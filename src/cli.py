@@ -263,6 +263,21 @@ def cmd_compare_real(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_test_wind(args: argparse.Namespace) -> int:
+    from src.data.wind_backup import test_wind_backup_health
+
+    res = test_wind_backup_health()
+    logging.info("Wind API Backup Health: ok=%s | EDB=%s (last=%s) | WSQ=%s",
+                 res.get("ok"), res.get("edb_ok"), res.get("edb_last_date"), res.get("wsq_ok"))
+    if res.get("edb_latest"):
+        logging.info("  Wind EDB Latest : %s", res["edb_latest"])
+    if res.get("wsq_latest"):
+        logging.info("  Wind WSQ Live   : %s", res["wsq_latest"])
+    if not res.get("ok"):
+        logging.warning("  Wind Backup Note: %s", res)
+    return 0 if res.get("ok") else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="master-ficc-rsi",
@@ -300,6 +315,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--shadow-nav-csv", type=str, default="", help="Optional override path to daily_nav_history.csv.")
     p_cmp.add_argument("--output-dir", type=str, default=str(PROJECT_ROOT / "outputs"))
     p_cmp.set_defaults(func=cmd_compare_real)
+
+    p_wind = sub.add_parser("test-wind", help="Test local Wind API (EDB + WSQ) backup connectivity across all FICC classes.")
+    p_wind.set_defaults(func=cmd_test_wind)
 
     return parser
 

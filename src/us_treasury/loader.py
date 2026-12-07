@@ -107,6 +107,7 @@ def load_us_treasury_curve(
 
     em_df = pd.DataFrame()
     yf_df = pd.DataFrame()
+    wind_df = pd.DataFrame()
     try:
         em_df = _fetch_eastmoney_us_curve(start_date)
     except Exception as exc:
@@ -116,14 +117,25 @@ def load_us_treasury_curve(
     except Exception as exc:
         logger.warning("Yahoo Finance US Treasury fetch failed (will fallback): %s", exc)
 
-    if em_df.empty and yf_df.empty:
+    # Automatic local Wind EDB backup whenever either primary source (Eastmoney or Yahoo) failed!
+    if em_df.empty or yf_df.empty:
+        try:
+            from src.data.wind_backup import fetch_wind_us_treasury_curve
+
+            logger.info("Triggering local Wind EDB backup for US Treasury curve (%s -> %s)...", start_date, end_date)
+            wind_df = fetch_wind_us_treasury_curve(start_date, end_date)
+            logger.info("Wind EDB US Treasury backup succeeded (%d rows).", len(wind_df))
+        except Exception as w_exc:
+            logger.warning("Wind EDB US Treasury backup unavailable: %s", w_exc)
+
+    if em_df.empty and yf_df.empty and wind_df.empty:
         if not cached.empty:
             logger.warning("Using cached US Treasury curve due to offline network.")
             return cached.loc[start_date:end_date], "cache_em_yahoo_ust"
-        raise RuntimeError("Both Eastmoney and Yahoo Finance US Treasury sources failed and no cache exists.")
+        raise RuntimeError("Eastmoney, Yahoo Finance, and Wind EDB US Treasury sources all failed and no cache exists.")
 
     idx = pd.DatetimeIndex([])
-    for df in (cached, em_df, yf_df):
+    for df in (cached, em_df, yf_df, wind_df):
         if not df.empty:
             idx = idx.union(df.index)
     idx = idx.sort_values().unique()
@@ -151,18 +163,28 @@ def load_us_treasury_curve(
                 fresh_y = yf_df[yf_col].reindex(idx)
                 merged[col] = merged[col].combine_first(fresh_y) if col in merged.columns else fresh_y
 
+    # Overlay Wind EDB backup for any missing/failed series
+    if not wind_df.empty:
+        for col in ("US_3M", "UST_2Y", "UST_5Y", "UST_10Y", "UST_30Y"):
+            if col in wind_df.columns:
+                w_s = wind_df[col].reindex(idx)
+                merged[col] = merged[col].combine_first(w_s) if col in merged.columns else w_s
+
     # Strict causal forward-fill ONLY (zero bfill!)
     merged = merged.ffill()
-    # If US_3M missing at very start, proxy conservatively from UST_2Y - 0.35% (purely causal same-day)
     if "US_3M" not in merged.columns or merged["US_3M"].isna().all():
         merged["US_3M"] = (merged["UST_2Y"] - 0.35).clip(lower=0.05)
     else:
         merged["US_3M"] = merged["US_3M"].fillna((merged["UST_2Y"] - 0.35).clip(lower=0.05))
     merged = merged.dropna(subset=list(UST_CODES))
 
-    # Persist clean cache
     merged.to_csv(cache_path)
-    src = "live_em_yahoo_ust" if (not em_df.empty or not yf_df.empty) else "cache_em_yahoo_ust"
+    if not em_df.empty or not yf_df.empty:
+        src = "live_em_yahoo_ust+wind_backup" if not wind_df.empty else "live_em_yahoo_ust"
+    elif not wind_df.empty:
+        src = "live_wind_edb_ust_backup"
+    else:
+        src = "cache_em_yahoo_ust"
     return merged, src
 
 

@@ -248,3 +248,27 @@ def test_compare_real_vs_shadow_and_e2e_rsi_reports(synth_panel, tmp_path: Path)
     assert a1.command == "run-master" and a1.generations == 3 and a1.ust_generations == 2 and a1.fresh
     a2 = parser.parse_args(["daily-step", "--no-refresh-ust"])
     assert a2.command == "daily-step" and a2.no_refresh_ust
+    a3 = parser.parse_args(["test-wind"])
+    assert a3.command == "test-wind"
+
+
+def test_us_treasury_loader_triggers_wind_backup_on_primary_failure(monkeypatch, tmp_path: Path):
+    from src.us_treasury import loader as ust_loader
+    from src.data import wind_backup
+
+    def _boom(*args, **kwargs):
+        raise ConnectionError("Primary simulated outage")
+
+    dates = pd.bdate_range("2026-11-20", "2026-12-04")
+    fake_wind = pd.DataFrame({
+        "US_3M": 4.30, "UST_2Y": 4.79, "UST_5Y": 4.85, "UST_10Y": 5.01, "UST_30Y": 5.37,
+    }, index=dates)
+
+    monkeypatch.setattr(ust_loader, "_fetch_eastmoney_us_curve", _boom)
+    monkeypatch.setattr(ust_loader, "_fetch_yahoo_us_curve", _boom)
+    monkeypatch.setattr(wind_backup, "fetch_wind_us_treasury_curve", lambda s, e: fake_wind)
+
+    df, src = ust_loader.load_us_treasury_curve("2026-11-20", "2026-12-04", cache_dir=tmp_path, refresh=True)
+    assert src == "live_wind_edb_ust_backup"
+    assert len(df) == len(dates)
+    assert abs(float(df["UST_10Y"].iloc[-1]) - 5.01) < 1e-6
