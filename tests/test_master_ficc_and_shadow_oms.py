@@ -29,6 +29,7 @@ from src.engine.allocator_backtester import (
 from src.engine.auditor import audit_source_code, audit_zero_lookahead
 from src.portfolio.risk_engine import compare_real_vs_shadow, compute_unified_ficc_risk
 from src.portfolio.shadow_oms import persist_shadow_portfolio, run_shadow_portfolio_simulation
+from src.portfolio.signal_inspector import inspect_daily_independent_signals
 from src.reporting.master_reports import (
     generate_master_daily_brief,
     generate_master_rsi_report,
@@ -203,18 +204,27 @@ def test_compare_real_vs_shadow_and_e2e_rsi_reports(synth_panel, tmp_path: Path)
     saved = persist_shadow_portfolio(shadow, tmp_path / "outputs" / "portfolio")
     snap = compute_unified_ficc_risk(synth_panel, shadow, clean_w.iloc[-1], cfg.risk)
 
+    sig = inspect_daily_independent_signals(synth_panel)
+    assert len(sig.engine_summary_df) == 6
+    assert len(sig.cn_curve_panel_df) == 6
+    assert len(sig.us_curve_panel_df) == 4
+    assert set(sig.all_signals_df["signal_direction"]).issubset({"做多", "做空", "不操作"})
+
     vis = synth_panel.slice_dates(splits.start_date, splits.wf_end)
     wf_tr = simulate_master_ficc_portfolio(compiled.generate_weights(vis), vis, cfg.risk)
     p1 = generate_master_rsi_report(vis, reloaded, wf_tr, "2023-01-01", "2024-12-31", tmp_path / "r1.md")
     p2 = generate_shadow_portfolio_report(synth_panel, champ, shadow, snap, clean_w, cfg.risk, tmp_path / "r2.md")
-    p3, p4 = generate_master_daily_brief(synth_panel, champ, shadow, snap, clean_w, cfg.risk, tmp_path / "d.md", tmp_path / "l.md")
+    p3, p4 = generate_master_daily_brief(synth_panel, champ, shadow, snap, clean_w, cfg.risk, tmp_path / "d.md", tmp_path / "l.md", sig_snap=sig)
     for p in (p1, p2, p3, p4):
         txt = p.read_text(encoding="utf-8")
         assert len(txt) > 500
         assert "\u00b7" not in txt
     assert "债券-美债" in p2.read_text(encoding="utf-8")
     assert "每日变化明细" in p2.read_text(encoding="utf-8")
-    assert "当日各大类持仓与盈亏变化" in p3.read_text(encoding="utf-8")
+    brief_txt = p3.read_text(encoding="utf-8")
+    assert "当日各标的独立 RSI 策略信号与利率曲线期限结构调整" in brief_txt
+    assert brief_txt.index("统一宏观仪表盘") < brief_txt.index("当日各标的独立 RSI 策略信号") < brief_txt.index("模拟参照组合分类持仓汇总")
+    assert "当日各大类持仓与盈亏变化" in brief_txt
 
     real_df = shadow.nav_history[["date", "nav"]].copy()
     real_df["real_nav"] = real_df["nav"] * np.linspace(1.0, 1.02, len(real_df))

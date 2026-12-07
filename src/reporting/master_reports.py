@@ -15,6 +15,7 @@ from src.data.bridge import MasterFICCPanel
 from src.engine.allocator_backtester import MasterBacktestTrace, compute_master_metrics
 from src.portfolio.risk_engine import UnifiedRiskSnapshot
 from src.portfolio.shadow_oms import ShadowPortfolioRunResult
+from src.portfolio.signal_inspector import IndependentSignalSnapshot, inspect_daily_independent_signals
 from src.rsi.meta_rsi import ArchivedMetaAllocator, MasterMetaRSI
 
 
@@ -480,6 +481,75 @@ def generate_shadow_portfolio_report(
     return out_path
 
 
+def _render_independent_signals_section(sig: IndependentSignalSnapshot) -> list[str]:
+    """Render Section 2: Daily Independent Layer-1 RSI Signals & Yield Curve Term-Structure Adjustments."""
+    lines: list[str] = [
+        f"## 2. 当日各标的独立 RSI 策略信号与利率曲线期限结构调整 ({sig.as_of_date} 收盘产出 -> T+1 执行参考)",
+        "",
+        "> 说明：以下为 6 大底层独立 RSI 引擎按最新收盘价/收益率各自独立产出的**原始策略信号**（尚未经过组合层风险预算缩放），覆盖全部品种的「做多 / 做空 / 不操作」及中债、美债期限结构调整。",
+        "",
+        "### 2A. 六大独立 RSI 策略引擎方向与结构调整总览",
+        "",
+        "| 独立引擎 | 活跃冠军策略 | 当日总体方向 | 引擎净/总信号 | 多/空/观望统计 | 当日变动品种数 | 期限结构 / 跨市场套利核心部署 |",
+        "|---|---|---|---:|---|---:|---|",
+    ]
+    for _, r in sig.engine_summary_df.iterrows():
+        lines.append(
+            f"| `{r['sleeve']}` {r['sleeve_cn']} | `{r['champion_id']}` | **{r['overall_signal']}** | "
+            f"`{float(r['net_signal_pct']):+.1f}%` / `{float(r['gross_signal_pct']):.1f}%` | "
+            f"{r['counts_desc']} | `{int(r['changed_today'])}` | {r['structure_and_stance']} |"
+        )
+
+    lines.extend([
+        "",
+        "### 2B. 中债 & 美债收益率曲线期限结构调整面板",
+        "",
+        "**中债曲线关键期限结构 (`1Y / 2-3Y / 5Y / 7Y / 10Y / 30Y`)**",
+        "",
+        "| 期限段 | 基准券 | 最新 YTM | 近 5 日变动 | PM 纯多头权重 (变动) | RV 相对价值权重 (变动) | 当日具体期限结构部署 |",
+        "|---|---|---:|---:|---:|---:|---|",
+    ])
+    for _, r in sig.cn_curve_panel_df.iterrows():
+        ytm_s = f"`{float(r['ytm_pct']):.3f}%`" if pd.notna(r["ytm_pct"]) else "N/A"
+        lines.append(
+            f"| {r['tenor_bucket']} | `{r['ref_code']}` | {ytm_s} | `{float(r['chg_5d_bp']):+.1f}bp` | "
+            f"`{float(r['pm_weight_pct']):+.1f}%` (`{float(r['pm_delta_pct']):+.1f}%`) | "
+            f"`{float(r['rv_weight_pct']):+.1f}%` (`{float(r['rv_delta_pct']):+.1f}%`) | {r['term_structure_action']} |"
+        )
+
+    lines.extend([
+        "",
+        "**美债曲线关键期限结构 (`2Y / 5Y / 10Y / 30Y` CME 期货)**",
+        "",
+        "| 期限段 | 品种 | 最新 YTM | 近 5 日变动 | 信号方向 | 独立目标权重 (变动) | 等效久期贡献 | 信号状态 |",
+        "|---|---|---:|---:|---|---:|---:|---|",
+    ])
+    for _, r in sig.us_curve_panel_df.iterrows():
+        ytm_s = f"`{float(r['ytm_pct']):.3f}%`" if pd.notna(r["ytm_pct"]) else "N/A"
+        lines.append(
+            f"| {r['tenor_bucket']} | `{r['code']}` | {ytm_s} | `{float(r['chg_5d_bp']):+.1f}bp` | "
+            f"**{r['signal_direction']}** | `{float(r['ust_weight_pct']):+.1f}%` (`{float(r['ust_delta_pct']):+.1f}%`) | "
+            f"`{float(r['dv01_contrib_dur']):+.2f}y` | {r['signal_status']} |"
+        )
+
+    lines.extend([
+        "",
+        f"### 2C. 全部标的独立 RSI 策略信号清单（共 `{len(sig.all_signals_df)}` 项，含做多 / 做空 / 不操作）",
+        "",
+        "| 分类 | 引擎 | 品种 | 最新价/YTM | 当日方向 | 独立目标权重 (昨 -> 今) | 信号变动状态 | 期限结构 / 策略逻辑 |",
+        "|---|---|---|---:|---|---|---|---|",
+    ])
+    for _, r in sig.all_signals_df.iterrows():
+        d_txt = f"**{r['signal_direction']}**" if r["signal_direction"] != "不操作" else "不操作"
+        lvl_s = f"`{float(r['latest_level']):.4f}`" if pd.notna(r["latest_level"]) else "N/A"
+        lines.append(
+            f"| {r['report_group']} | `{r['sleeve']}` | `{r['code']}` {r['cn_name']} | {lvl_s} | {d_txt} | "
+            f"`{float(r['prev_signal_pct']):+.1f}% -> {float(r['curr_signal_pct']):+.1f}%` | "
+            f"{r['signal_status']} | {r['role_and_curve_note']} |"
+        )
+    return lines
+
+
 def generate_master_daily_brief(
     panel: MasterFICCPanel,
     champ: ArchivedMetaAllocator,
@@ -489,11 +559,13 @@ def generate_master_daily_brief(
     risk_cfg: MasterRiskConfig,
     daily_path: Path,
     latest_path: Path,
+    sig_snap: IndependentSignalSnapshot | None = None,
 ) -> tuple[Path, Path]:
-    """Write 1-page institutional CIO Daily EOD Brief (Macro + Categorized Holdings + Today's Changes)."""
+    """Write institutional CIO Daily EOD Brief (Macro -> Independent RSI Signals -> Shadow Portfolio)."""
     daily_path.parent.mkdir(parents=True, exist_ok=True)
     latest_path.parent.mkdir(parents=True, exist_ok=True)
 
+    sig = sig_snap or inspect_daily_independent_signals(panel)
     dr_sim = panel.macro["DR007"].loc[shadow.start_date:shadow.end_date]
     kpi = _compute_shadow_kpis(shadow, dr_sim, trading_days=risk_cfg.trading_days_per_year)
     m_last = panel.macro.iloc[-1]
@@ -535,9 +607,13 @@ def generate_master_daily_brief(
         f"| 全球美元/恐慌 | DXY / VIX / 10Y TIPS | `{_mget('DXY')}` / `{_mget('VIX')}` / `{_mget('US_REAL_10Y')}%` | 人民币汇率 | USDCNY / 离在岸价差 | `{_mget('USDCNY', '{:.4f}')}` / `{_mget('CNH_CNY_BASIS_BPS', '{:+.1f}')}bp` |",
         f"| 黄金内外盘 | 沪金溢价 (CNY/g / bps) | `{_mget('AU_PREMIUM_CNY_G', '{:+.2f}')}` / `{_mget('AU_PREMIUM_BPS', '{:+.0f}')}bp` | 白银与比价 | 沪银13%税后溢价 / 金银比 GSR | `{_mget('AG_PREMIUM_BPS', '{:+.0f}')}bp` / `{_mget('GSR', '{:.1f}')}` |",
         "",
-        "## 2. 分类持仓汇总与统一风险敞口",
+        *_render_independent_signals_section(sig),
+        "",
+        "## 3. 模拟参照组合分类持仓汇总与统一风险敞口",
         "",
         *_render_category_summary_table(shadow.category_summary_df),
+        "",
+        f"> 口径说明：**净权重** = 多空代数和（方向性净敞口）；**总权重** = 多空绝对值之和（名义头寸总规模，满足 `总权重 >= |净权重|`，差额体现内外盘/跨期限套利对冲腿）。总权重超 100% 源于美债/金银/外汇期货的**低保证金衍生品叠加杠杆**，当前真实本金+保证金占用率为 **`{risk_snap.margin_utilization_pct:.1f}%`**（未借钱透支）。",
         "",
         f"- **全组合统一风险指标**: 95% 日 VaR = **`{risk_snap.var95_daily_wan_cny:,.1f}万`** (`{risk_snap.var95_daily_pct:.2%}`) | "
         f"中债 DV01 = **`{risk_snap.bond_dv01_wan_per_bp:+,.2f}万/bp`** (`{risk_snap.bond_portfolio_duration:.2f}y`) | "
@@ -547,9 +623,9 @@ def generate_master_daily_brief(
         f"USDCNY Delta = **`{risk_snap.fx_net_usdcny_delta_wan_per_1pct:+,.1f}万/1%`** | "
         f"保证金占用 = **`{risk_snap.margin_utilization_pct:.1f}%`**",
         "",
-        f"## 3. 当日 ({as_of}) 分类变化与近期开关仓明细",
+        f"## 4. 当日 ({as_of}) 分类变化与近期开关仓明细",
         "",
-        "### 3A. 当日各大类持仓与盈亏变化",
+        "### 4A. 当日各大类持仓与盈亏变化",
         "",
         "| 资产分类 | 昨日净权重 -> 今日净权重 | 权重变动 | 净成交额 (万) | 当日 MTM 盈亏 (万) | 当日滑点 (万) | 当日净盈亏 (万) | 调仓笔数 |",
         "|---|---|---:|---:|---:|---:|---:|---:|",
@@ -564,7 +640,7 @@ def generate_master_daily_brief(
 
     lines.extend([
         "",
-        f"### 3B. 模拟 OMS 开关仓/调仓指令 (当日 `{len(today_tickets)}` 笔 / 近 5 日 `{len(recent_tickets)}` 笔)",
+        f"### 4B. 模拟 OMS 开关仓/调仓指令 (当日 `{len(today_tickets)}` 笔 / 近 5 日 `{len(recent_tickets)}` 笔)",
         "",
     ])
     if len(recent_tickets):
@@ -583,7 +659,7 @@ def generate_master_daily_brief(
 
     lines.extend([
         "",
-        "## 4. 持仓止盈止损预警与实盘对照指引",
+        "## 5. 持仓止盈止损预警与实盘对照指引",
         "",
     ])
     if alerts:
@@ -597,7 +673,8 @@ def generate_master_daily_brief(
 
     lines.extend([
         "",
-        "- **账本明细与实盘对标**:",
+        "- **账本与信号明细**:",
+        "  - 当日全品种独立信号: `outputs/portfolio/daily_independent_signals.csv` | 中美债曲线期限结构: `outputs/portfolio/cn_yield_curve_term_structure.csv` & `us_yield_curve_term_structure.csv`",
         "  - 分类持仓汇总: `outputs/portfolio/categorized_positions_summary.csv` | 分组明细: `outputs/portfolio/positions_snapshot.csv`",
         "  - 每日变化明细: `outputs/portfolio/daily_category_changes.csv` (大类逐日) | `outputs/portfolio/daily_position_changes.csv` (标的逐日)",
         "  - 实盘对标命令: `.venv/bin/python src/cli.py compare-real --real-nav-csv templates/real_portfolio_nav_template.csv`",

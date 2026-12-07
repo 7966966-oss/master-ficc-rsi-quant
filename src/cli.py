@@ -29,6 +29,7 @@ from src.engine.allocator_backtester import (
 )
 from src.portfolio.risk_engine import compare_real_vs_shadow, compute_unified_ficc_risk
 from src.portfolio.shadow_oms import persist_shadow_portfolio, run_shadow_portfolio_simulation
+from src.portfolio.signal_inspector import inspect_daily_independent_signals
 from src.reporting.master_reports import (
     generate_master_daily_brief,
     generate_master_rsi_report,
@@ -147,6 +148,8 @@ def _execute_shadow_and_reports(cfg: MasterSystemConfig, panel, rsi: MasterMetaR
     )
 
     daily_dir = cfg.output_dir / "daily" / shadow_res.end_date
+    sig_snap = inspect_daily_independent_signals(panel)
+
     daily_brief, latest_brief = generate_master_daily_brief(
         panel=panel,
         champ=champ,
@@ -156,7 +159,15 @@ def _execute_shadow_and_reports(cfg: MasterSystemConfig, panel, rsi: MasterMetaR
         risk_cfg=cfg.risk,
         daily_path=daily_dir / "MASTER_FICC_DAILY_BRIEF.md",
         latest_path=reports_dir / "MASTER_FICC_DAILY_BRIEF.md",
+        sig_snap=sig_snap,
     )
+
+    # Save complete daily independent signals & curve term-structure CSVs (both portfolio/ latest & daily/ archive!)
+    for target_dir in (portfolio_dir, daily_dir):
+        sig_snap.all_signals_df.to_csv(target_dir / "daily_independent_signals.csv", index=False)
+        sig_snap.engine_summary_df.to_csv(target_dir / "daily_engine_signals_summary.csv", index=False)
+        sig_snap.cn_curve_panel_df.to_csv(target_dir / "cn_yield_curve_term_structure.csv", index=False)
+        sig_snap.us_curve_panel_df.to_csv(target_dir / "us_yield_curve_term_structure.csv", index=False)
 
     # Save complete daily archive bundle (categorized holdings + today's position & category changes!)
     shadow_res.category_summary_df.to_csv(daily_dir / "categorized_positions_summary.csv", index=False)

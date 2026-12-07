@@ -1,6 +1,6 @@
 # 大 FICC 统一元配置 RSI 进化报告 (6子仓: 中债 + 美债 + 黄金 + 白银 + 外汇)
 
-> 生成时间 (UTC): `2026-12-07T07:37:47+00:00`  
+> 生成时间 (UTC): `2026-12-07T07:56:28+00:00`  
 > 数据联邦源: `federated(official_cfets_chinabond_cache + cache_em_yahoo_ust + cache_fred_yahoo_shfe)`  
 > 进化严格隔离窗: **Dev (`<= 2022-12-30`) + Walk-Forward (`2022-12-31 ~ 2024-12-31`)**（`>= 2025-01-01` 模拟实盘窗物理不可见）
 
