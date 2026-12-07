@@ -1,0 +1,550 @@
+"""Institutional CIO Reports for Unified Master FICC RSI & Shadow Reference Portfolio."""
+
+from __future__ import annotations
+
+import math
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from config import ALL_SLEEVES, MasterRiskConfig, SLEEVE_CN_NAMES, SleeveId
+from src.data.bridge import MasterFICCPanel
+from src.engine.allocator_backtester import MasterBacktestTrace, compute_master_metrics
+from src.portfolio.risk_engine import UnifiedRiskSnapshot
+from src.portfolio.shadow_oms import ShadowPortfolioRunResult
+from src.rsi.meta_rsi import ArchivedMetaAllocator, MasterMetaRSI
+
+
+def _fmt_pct(val: float, digits: int = 2, signed: bool = True) -> str:
+    if not np.isfinite(val):
+        return "N/A"
+    return f"{val:+.{digits}%}" if signed else f"{val:.{digits}%}"
+
+
+def _fmt_wan(val_cny: float, signed: bool = True) -> str:
+    w = val_cny / 1e4
+    return f"{w:+,.2f}万" if signed else f"{w:,.2f}万"
+
+
+def _compute_sleeve_period_stats(
+    ret_s: pd.Series,
+    dr007: pd.Series,
+    trading_days: float = 250.0,
+) -> dict[str, float]:
+    r = ret_s.fillna(0.0)
+    if len(r) < 5:
+        return {"cum": 0.0, "cagr": 0.0, "vol": 0.0, "sharpe": 0.0, "max_dd": 0.0}
+    eq = (1.0 + r).cumprod()
+    cum = float(eq.iloc[-1] - 1.0)
+    years = max(len(r) / trading_days, 1e-6)
+    cagr = float(max(eq.iloc[-1], 1e-9) ** (1.0 / years) - 1.0)
+    vol = float(r.std(ddof=1) * math.sqrt(trading_days))
+    rf = (dr007.reindex(r.index).ffill().fillna(1.80) / 100.0) / trading_days
+    ex = r - rf
+    sharpe = float((ex.mean() * trading_days) / vol) if vol > 1e-9 else 0.0
+    max_dd = float((eq / eq.cummax() - 1.0).min())
+    return {"cum": cum, "cagr": cagr, "vol": vol, "sharpe": sharpe, "max_dd": max_dd}
+
+
+def _compute_shadow_kpis(shadow: ShadowPortfolioRunResult, dr007: pd.Series, trading_days: float = 250.0) -> dict[str, Any]:
+    df = shadow.nav_history.copy()
+    df["dt"] = pd.to_datetime(df["date"])
+    df = df.set_index("dt").sort_index()
+    r = df["daily_return"].fillna(0.0)
+    n = len(r)
+    years = max(n / trading_days, 1e-6)
+    cum = float(df["nav"].iloc[-1] - 1.0)
+    cagr = float(max(df["nav"].iloc[-1], 1e-9) ** (1.0 / years) - 1.0)
+    vol = float(r.std(ddof=1) * math.sqrt(trading_days)) if n > 2 else 0.0
+    rf = (dr007.reindex(df.index).ffill().fillna(1.80) / 100.0) / trading_days
+    ex = r - rf
+    sharpe = float((ex.mean() * trading_days) / vol) if vol > 1e-9 else 0.0
+    down = ex[ex < 0.0]
+    dvol = float(down.std(ddof=1) * math.sqrt(trading_days)) if len(down) > 5 else vol
+    sortino = float((ex.mean() * trading_days) / dvol) if dvol > 1e-9 else 0.0
+
+    dd = df["drawdown"]
+    max_dd = float(dd.min())
+    max_dd_date = str(dd.idxmin().date()) if len(dd) else shadow.end_date
+    cur_dd = float(dd.iloc[-1])
+    calmar = float(cagr / abs(max_dd)) if abs(max_dd) > 1e-6 else 0.0
+
+    # Window returns: Today, 5D, MTD, YTD
+    last_dt = df.index[-1]
+    ret_1d = float(r.iloc[-1])
+    pnl_1d = float(df["daily_pnl_cny"].iloc[-1])
+    ret_5d = float(df["nav"].iloc[-1] / df["nav"].iloc[max(0, n - 6)] - 1.0) if n >= 2 else 0.0
+    mtd_mask = (df.index.year == last_dt.year) & (df.index.month == last_dt.month)
+    mtd_idx = df.index[mtd_mask]
+    if len(mtd_idx) >= 1:
+        pos0 = df.index.get_loc(mtd_idx[0])
+        base_mtd = float(df["nav"].iloc[pos0 - 1]) if isinstance(pos0, int) and pos0 > 0 else 1.0
+        ret_mtd = float(df["nav"].iloc[-1] / base_mtd - 1.0)
+    else:
+        ret_mtd = 0.0
+    ytd_mask = df.index.year == last_dt.year
+    ytd_idx = df.index[ytd_mask]
+    if len(ytd_idx) >= 1:
+        pos0 = df.index.get_loc(ytd_idx[0])
+        base_ytd = float(df["nav"].iloc[pos0 - 1]) if isinstance(pos0, int) and pos0 > 0 else 1.0
+        ret_ytd = float(df["nav"].iloc[-1] / base_ytd - 1.0)
+    else:
+        ret_ytd = 0.0
+
+    pos_days = int((r > 0).sum())
+    win_day_ratio = pos_days / max(n, 1)
+
+    return {
+        "n_days": n,
+        "cum_return": cum,
+        "cagr": cagr,
+        "annual_vol": vol,
+        "sharpe": sharpe,
+        "sortino": sortino,
+        "calmar": calmar,
+        "max_dd": max_dd,
+        "max_dd_date": max_dd_date,
+        "cur_dd": cur_dd,
+        "ret_1d": ret_1d,
+        "pnl_1d_cny": pnl_1d,
+        "ret_5d": ret_5d,
+        "ret_mtd": ret_mtd,
+        "ret_ytd": ret_ytd,
+        "win_day_ratio": win_day_ratio,
+        "avg_gross_leverage": float(df["gross_leverage"].mean()),
+    }
+
+
+def generate_master_rsi_report(
+    panel: MasterFICCPanel,
+    rsi: MasterMetaRSI,
+    champ_wf_trace: MasterBacktestTrace,
+    wf_start: str,
+    wf_end: str,
+    out_path: Path,
+) -> Path:
+    """Write Layer-2 Cross-Sleeve Meta-Allocator RSI evolution report (strictly <= 2024-12-31)."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    champ = rsi.champion()
+    dr_wf = panel.macro["DR007"].loc[wf_start:wf_end]
+
+    lines: list[str] = [
+        "# 大 FICC 统一元配置 RSI 进化报告 (Layer-2 Meta-Allocator)",
+        "",
+        f"> 生成时间 (UTC): `{datetime.now(timezone.utc).isoformat(timespec='seconds')}`  ",
+        f"> 数据联邦源: `{panel.source}`  ",
+        f"> 进化严格隔离窗: **Dev (`<= 2022-12-30`) + Walk-Forward (`{wf_start} ~ {wf_end}`)**（`>= 2025-01-01` 模拟实盘窗物理不可见）",
+        "",
+        "## 1. 三层联邦大 FICC 架构与底层 5 子仓冠军",
+        "",
+        "| 子仓代码 | 业务定位 | 底层引擎 | 活跃冠军策略 ID | 保证金占用率 |",
+        "|---|---|---|---|---|",
+    ]
+    margin_disp = {"cn_bond_pm": "100% (现券本金)", "cn_bond_rv": "45% (现券+国债期货)", "gold": "12% (内外盘期货)", "silver": "15% (内外盘期货)", "fx": "8% (机构外汇保证金)"}
+    engine_disp = {"cn_bond_pm": "cn-bond-rsi-quant", "cn_bond_rv": "cn-bond-rsi-quant", "gold": "global-ficc-rsi-quant", "silver": "global-ficc-rsi-quant", "fx": "global-ficc-rsi-quant"}
+    for sk in ALL_SLEEVES:
+        lines.append(f"| `{sk}` | {SLEEVE_CN_NAMES[sk]} | `{engine_disp[sk]}` | `{panel.champion_ids.get(sk, 'N/A')}` | {margin_disp[sk]} |")
+
+    lines.extend([
+        "",
+        f"## 2. 跨资产合成协同效应检验 (Walk-Forward `{wf_start} ~ {wf_end}`)",
+        "",
+        "| 策略 / 单子仓 | 区间累计收益 | 年化 CAGR | 年化波动率 | 夏普比率 (超 DR007) | 最大回撤 |",
+        "|---|---:|---:|---:|---:|---:|",
+    ])
+    for sk in ALL_SLEEVES:
+        st = _compute_sleeve_period_stats(panel.sleeve_returns_cny.loc[wf_start:wf_end, sk], dr_wf)
+        lines.append(
+            f"| 单子仓: {SLEEVE_CN_NAMES[sk]} | {_fmt_pct(st['cum'])} | {_fmt_pct(st['cagr'])} | "
+            f"{_fmt_pct(st['vol'], signed=False)} | {st['sharpe']:.2f} | {_fmt_pct(st['max_dd'])} |"
+        )
+    wf_m = compute_master_metrics(
+        champ_wf_trace.net_returns.loc[wf_start:wf_end],
+        champ_wf_trace.turnover.loc[wf_start:wf_end],
+        champ_wf_trace.sleeve_weights.shift(1).fillna(0.0).sum(axis=1).loc[wf_start:wf_end],
+        champ_wf_trace.collateral_carry.loc[wf_start:wf_end],
+        champ_wf_trace.rebal_cost.loc[wf_start:wf_end],
+        dr_wf,
+        n_trials=max(1, len(rsi.history)),
+    )
+    lines.append(
+        f"| **统一大 FICC 冠军 (`{champ.spec.allocator_id if champ else 'N/A'}`)** | "
+        f"**{_fmt_pct(wf_m.total_return)}** | **{_fmt_pct(wf_m.cagr)}** | "
+        f"**{_fmt_pct(wf_m.annual_vol, signed=False)}** | **{wf_m.sharpe:.2f}** | **{_fmt_pct(wf_m.max_drawdown)}** |"
+    )
+
+    lines.extend([
+        "",
+        "## 3. Layer-2 元配置 MAP-Elites 生态位冠军榜",
+        "",
+        "| 生态位家族 | 策略 ID | Dev 夏普 | WF 夏普 (1×) | WF 夏普 (2×压测) | WF CAGR | WF 波动率 | WF 最大回撤 | DSR 置信度 | ±10% 平台稳定性 | 综合适应度 | 晋升状态 |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+    ])
+    all_cands = sorted(
+        list({e.family: e for e in (*rsi.stepping_pool.values(), *rsi.elites.values())}.values()),
+        key=lambda x: x.fitness_score,
+        reverse=True,
+    )
+    for item in all_cands:
+        tag = "PROMOTED (冠军)" if (champ and item.spec.allocator_id == champ.spec.allocator_id) else ("PROMOTED" if item.promoted else "STEPPING_STONE")
+        lines.append(
+            f"| `{item.family}` | `{item.spec.allocator_id}` | {item.dev_sharpe:.2f} | {item.wf_sharpe:.2f} | "
+            f"{item.wf_2x_sharpe:.2f} | {_fmt_pct(item.wf_cagr)} | {_fmt_pct(item.wf_vol, signed=False)} | "
+            f"{_fmt_pct(item.wf_max_dd)} | {item.wf_dsr_prob:.0%} | {item.plateau_retention:.0%} | "
+            f"{item.fitness_score:.3f} | {tag} |"
+        )
+
+    if champ is not None:
+        lines.extend([
+            "",
+            "## 4. 当选大 FICC 冠军元配置解析",
+            "",
+            f"- **冠军 ID**: `{champ.spec.allocator_id}` ({champ.spec.name})",
+            f"- **参数向量**: `{champ.spec.params}`",
+            f"- **演化假设**: {champ.spec.hypothesis}",
+            f"- **闲置保证金 DR007 利息年化贡献 (WF)**: `+{wf_m.collateral_carry_ann_pct:.2f}%`",
+            f"- **跨仓再平衡摩擦年化损耗 (WF)**: `{wf_m.rebal_cost_ann_pct:+.2f}%` (年化单边换手 `{wf_m.annual_turnover:.2f}x`)",
+        ])
+
+    n_total = len(rsi.history)
+    n_prom = sum(1 for r in rsi.history if r.get("promoted"))
+    lines.extend([
+        "",
+        "## 5. L3 跨代研究记忆 2.0（防衰减结构化反思）",
+        "",
+        f"- 本轮共验证候选元配置 **{n_total}** 个，其中通过全部防过拟合/2×压测/DSR/平台门控晋升 **{n_prom}** 个。",
+        "- **永久铁律（不可被压缩覆盖）**:",
+        *[f"  - {r}" for r in rsi.permanent_invariants],
+        "- **算子 EMA 自适应权重**:",
+        *[f"  - `{op}`: `{w:.3f}`" for op, w in sorted(rsi.op_weights.items(), key=lambda kv: kv[1], reverse=True)],
+        "",
+    ])
+
+    out_path.write_text("\n".join(lines), encoding="utf-8")
+    return out_path
+
+
+def generate_shadow_portfolio_report(
+    panel: MasterFICCPanel,
+    champ: ArchivedMetaAllocator,
+    shadow: ShadowPortfolioRunResult,
+    risk_snap: UnifiedRiskSnapshot,
+    master_weights: pd.DataFrame,
+    risk_cfg: MasterRiskConfig,
+    out_path: Path,
+) -> Path:
+    """Write full institutional CNY 100M Shadow Reference Portfolio report (100% OOS >= 2025-01-01)."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    dr_sim = panel.macro["DR007"].loc[shadow.start_date:shadow.end_date]
+    kpi = _compute_shadow_kpis(shadow, dr_sim, trading_days=risk_cfg.trading_days_per_year)
+    final_usd = shadow.final_equity_cny / max(shadow.final_usdcny, 1e-6)
+    tot_pnl = shadow.final_equity_cny - shadow.initial_capital_cny
+
+    lines: list[str] = [
+        "# 大 FICC 统一模拟参照组合报告 (Shadow Reference Portfolio)",
+        "",
+        f"> 模拟区间 (100% 样本外冷库实盘演练): **`{shadow.start_date}` 至 `{shadow.end_date}`** ({kpi['n_days']} 个交易日)  ",
+        f"> 基准货币与初始本金: **¥{shadow.initial_capital_cny/1e8:.2f} 亿元人民币** (折合 USD 等值参照)  ",
+        f"> 驱动元配置冠军: `{champ.spec.allocator_id}` (`{champ.family}`，目标年化波动率 `{risk_cfg.target_annual_vol:.1%}`)  ",
+        f"> 严格执行机制: **T-1 收盘生成 5 子仓 + 31 标的信号 -> T 日模拟 OMS 开关仓与复式记账，零前视泄漏**",
+        "",
+        "## 1. 核心净值与风险调整绩效 (100% Out-of-Sample)",
+        "",
+        "| 核心指标 | 模拟参照组合实绩 | 说明 |",
+        "|---|---:|---|",
+        f"| 期末总权益 (CNY) | **¥{shadow.final_equity_cny/1e8:.4f} 亿** ({_fmt_wan(tot_pnl)} 净盈亏) | 折合 USD `${final_usd/1e6:,.2f}M` (按 USDCNY `{shadow.final_usdcny:.4f}`) |",
+        f"| 期末单位净值 (NAV) | **{shadow.final_nav:.4f}** | 成立日 `{shadow.start_date}` 锚定 `1.0000` |",
+        f"| 区间累计收益率 | **{_fmt_pct(kpi['cum_return'])}** | 今日 `{_fmt_pct(kpi['ret_1d'])}` / 近 5 日 `{_fmt_pct(kpi['ret_5d'])}` / MTD `{_fmt_pct(kpi['ret_mtd'])}` / YTD `{_fmt_pct(kpi['ret_ytd'])}` |",
+        f"| 年化收益率 (CAGR) | **{_fmt_pct(kpi['cagr'])}** | 扣除全部滑点、回购融资成本并计入 DR007 闲置保证金利息 |",
+        f"| 年化实现波动率 | **{_fmt_pct(kpi['annual_vol'], signed=False)}** | 锚定全天候均衡 FICC 风险预算 (`6% ~ 8%`) |",
+        f"| 年化夏普比率 (超 DR007) | **{kpi['sharpe']:.2f}** | 索提诺比率 `{kpi['sortino']:.2f}` / 卡玛比率 `{kpi['calmar']:.2f}` |",
+        f"| 区间最大回撤 (MaxDD) | **{_fmt_pct(kpi['max_dd'])}** | 发生于 `{kpi['max_dd_date']}`；当前动态回撤 `{_fmt_pct(kpi['cur_dd'])}` |",
+        f"| 日度胜率 / 平均总杠杆 | `{kpi['win_day_ratio']:.1%}` / `{kpi['avg_gross_leverage']:.2f}x` | 当前总杠杆 `{risk_snap.gross_leverage:.2f}x`，保证金占用 `{risk_snap.margin_utilization_pct:.1f}%` |",
+        "",
+        "## 2. 复式损益精准核对表 (Double-Entry PnL Reconciliation)",
+        "",
+        "| 会计科目 | 累计金额 (万元 CNY) | 占期初本金比例 | 会计勾稽说明 |",
+        "|---|---:|---:|---|",
+        f"| 期初投入本金 | `{shadow.initial_capital_cny/1e4:,.2f}万` | `100.00%` | 人民币本位币初始资本 |",
+        f"| `+` 累计已实现交易盈亏 | `{_fmt_wan(shadow.cum_realized_pnl_cny)}` | `{_fmt_pct(shadow.cum_realized_pnl_cny / shadow.initial_capital_cny)}` | 平仓、反手与减仓兑现的价差与持仓票息 |",
+        f"| `+` 当前在途持仓浮动盈亏 | `{_fmt_wan(shadow.open_unrealized_pnl_cny)}` | `{_fmt_pct(shadow.open_unrealized_pnl_cny / shadow.initial_capital_cny)}` | 按 `{shadow.end_date}` 最新市值/收益率盯市 |",
+        f"| ` ` *(附注: 期间累计票息/展期 Carry)* | *`{_fmt_wan(shadow.cum_carry_accrued_cny)}`* | *`{_fmt_pct(shadow.cum_carry_accrued_cny / shadow.initial_capital_cny)}`* | *已包含在上述已实现与浮动盈亏中（不重复加计）* |",
+        f"| `+` 闲置保证金 DR007 利息收入 | `{_fmt_wan(shadow.cum_collateral_interest_cny)}` | `{_fmt_pct(shadow.cum_collateral_interest_cny / shadow.initial_capital_cny)}` | 期货/外汇低保证金释放现金按 `DR007 - 20bp` 计息 |",
+        f"| `-` 债券超配回购融资成本 (R007) | `-{shadow.cum_repo_funding_cny/1e4:,.2f}万` | `-{shadow.cum_repo_funding_cny/shadow.initial_capital_cny:.2%}` | 中债现券杠杆超出子仓配置本金部分按 R007 计息 |",
+        f"| `-` 累计交易滑点与冲击成本 | `-{shadow.cum_slippage_cny/1e4:,.2f}万` | `-{shadow.cum_slippage_cny/shadow.initial_capital_cny:.2%}` | 按 31 个品种逐笔真实单边买卖点差/久期冲击扣减 |",
+        f"| **期末净资产总权益** | **`{shadow.final_equity_cny/1e4:,.2f}万`** | **`{shadow.final_nav:.2%}`** | **复式账本核对残差: `¥{shadow.accounting_residual_cny:.4f}` (精确闭合)** |",
+        "",
+        "## 3. 模拟 OMS 开关仓执行质量统计",
+        "",
+    ]
+    cs = shadow.closed_trade_stats
+    action_counts = shadow.trades_df["action"].value_counts().to_dict() if len(shadow.trades_df) else {}
+    act_summary = " / ".join(f"{k}: {v}笔" for k, v in action_counts.items()) if action_counts else "无交易"
+    lines.extend([
+        f"- **总模拟成交指令单**: `{int(cs['total_tickets'])}` 笔（明细分布: {act_summary}）",
+        f"- **已平仓/大幅减仓兑现事件**: `{int(cs['n_closed_events'])}` 次 | **胜率**: **`{cs['win_rate']:.1%}`** | **盈亏比 (Profit Factor)**: **`{cs['profit_factor']:.2f}`**",
+        f"- **平均持仓周期**: `{cs['avg_holding_days']:.1f}` 个交易日 | **平均盈利**: `+{cs['avg_win_wan_cny']:,.2f}万` | **平均亏损**: `{cs['avg_loss_wan_cny']:,.2f}万`",
+        "",
+        f"## 4. 五大子仓业绩归因、风险贡献与样本外相关性 (`{shadow.start_date} ~ {shadow.end_date}`)",
+        "",
+        "| 子仓 | 当前目标权重 | 边际风险贡献 (MRC%) | 模拟累计盈亏 (万元) | 同期单子仓 CAGR | 同期单子仓夏普 | 同期单子仓最大回撤 |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ])
+    latest_w = master_weights.reindex(panel.dates).ffill().iloc[-1]
+    for sk in ALL_SLEEVES:
+        pnl_col = f"pnl_{sk}"
+        s_pnl = float(shadow.nav_history[pnl_col].sum()) if pnl_col in shadow.nav_history.columns else 0.0
+        st = _compute_sleeve_period_stats(panel.sleeve_returns_cny.loc[shadow.start_date:shadow.end_date, sk], dr_sim)
+        lines.append(
+            f"| {SLEEVE_CN_NAMES[sk]} | `{float(latest_w[sk]):.1%}` | `{risk_snap.sleeve_risk_contrib_pct.get(sk, 0.0):.1f}%` | "
+            f"`{_fmt_wan(s_pnl)}` | `{_fmt_pct(st['cagr'])}` | `{st['sharpe']:.2f}` | `{_fmt_pct(st['max_dd'])}` |"
+        )
+
+    lines.extend([
+        "",
+        "### 5×5 跨子仓日收益实现相关系数矩阵 (样本外)",
+        "",
+        "| 子仓 | " + " | ".join(f"`{sk}`" for sk in ALL_SLEEVES) + " |",
+        "|---|" + "---:|" * len(ALL_SLEEVES),
+    ])
+    for r_sk in ALL_SLEEVES:
+        row_vals = " | ".join(f"{float(risk_snap.sleeve_corr_matrix.loc[r_sk, c_sk]):+.2f}" for c_sk in ALL_SLEEVES)
+        lines.append(f"| `{r_sk}` | {row_vals} |")
+
+    lines.extend([
+        "",
+        "## 5. 跨大类 FICC 统一风险仪表盘与因子希腊字母",
+        "",
+        "| 风险维度 | 数值 | 资金 / 敞口尺度解释 |",
+        "|---|---:|---|",
+        f"| 95% 日度历史 VaR | **{_fmt_pct(risk_snap.var95_daily_pct, signed=False)}** (`{risk_snap.var95_daily_wan_cny:,.2f}万 CNY`) | 正常市况下 95% 置信度单日最大亏损阈值 |",
+        f"| 95% 日度尾部 CVaR (ES) | **{_fmt_pct(risk_snap.cvar95_daily_pct, signed=False)}** (`{risk_snap.cvar95_daily_wan_cny:,.2f}万 CNY`) | 击穿 95% VaR 后的条件平均单日亏损 |",
+        f"| 99% 日度极端 VaR | **{_fmt_pct(risk_snap.var99_daily_pct, signed=False)}** (`{risk_snap.var99_daily_wan_cny:,.2f}万 CNY`) | 约每百个交易日一遇的极端波动日损失 |",
+        f"| 中债组合总 DV01 | **`{risk_snap.bond_dv01_wan_per_bp:+,.2f}万 / bp`** | 中债收益率曲线平行下行 1bp 的组合估值变动 |",
+        f"| 组合口径中债等效久期 | **`{risk_snap.bond_portfolio_duration:.2f} 年`** | 按总权益折算后的全组合利率久期敞口 |",
+        f"| 黄金净 Delta (内外盘合计) | **`{risk_snap.gold_net_delta_wan_per_1pct:+,.2f}万 / 1%`** | 黄金价格每上涨 1% 带来的组合净盈亏 |",
+        f"| 白银净 Delta (内外盘合计) | **`{risk_snap.silver_net_delta_wan_per_1pct:+,.2f}万 / 1%`** | 白银价格每上涨 1% 带来的组合净盈亏 |",
+        f"| 人民币汇率 USDCNY 净 Delta | **`{risk_snap.fx_net_usdcny_delta_wan_per_1pct:+,.2f}万 / 1%`** | 美元兑人民币每上涨 1%（人民币贬值）的外汇头寸净盈亏 |",
+        f"| G10 交叉外汇总敞口 | **`{risk_snap.fx_g10_gross_wan:,.2f}万 CNY`** | EUR/JPY/GBP/AUD/CAD/CHF 活跃名义敞口绝对值之和 |",
+        f"| 保证金占用率 / 总杠杆 | **`{risk_snap.margin_utilization_pct:.1f}%`** / **`{risk_snap.gross_leverage:.2f}x`** | 剩余闲置现金持续享受银行间 DR007 利息保护 |",
+        "",
+        "## 6. 跨 FICC 联合极端压力测试 (债 + 金银 + 外汇同步冲击)",
+        "",
+        "| 极端联合压力情景 | 冲击设定 | 中债盈亏 | 贵金属盈亏 | 外汇盈亏 | 组合合计盈亏 | 占净值比 |",
+        "|---|---|---:|---:|---:|---:|---:|",
+    ])
+    for st in risk_snap.stress_scenarios:
+        lines.append(
+            f"| {st.name} | {st.description} | `{st.bond_pnl_wan:+,.1f}万` | `{st.metal_pnl_wan:+,.1f}万` | "
+            f"`{st.fx_pnl_wan:+,.1f}万` | **`{st.pnl_wan_cny:+,.1f}万`** | **`{_fmt_pct(st.pnl_pct)}`** |"
+        )
+
+    lines.extend([
+        "",
+        f"## 7. 模拟组合最新在途持仓明细 (截至 `{shadow.end_date}`, 共 `{len(shadow.open_positions)}` 笔)",
+        "",
+        "| 子仓 | 品种 | 方向 | 占净值权重 | 名义本金 (万) | 实盘折算数量 | 建仓日 | 均价/均YTM | 最新价/YTM | 持仓天数 | 浮动盈亏 (万) | 风控预警 |",
+        "|---|---|---|---:|---:|---|---|---:|---:|---:|---:|---|",
+    ])
+    if len(shadow.positions_df):
+        for _, row in shadow.positions_df.iterrows():
+            lines.append(
+                f"| `{row['sleeve']}` | `{row['code']}` {row['cn_name']} | **{row['direction']}** | "
+                f"`{float(row['weight_pct']):+.2f}%` | `{float(row['notional_wan_cny']):+,.1f}` | {row['quantity_desc']} | "
+                f"{row['entry_date']} | `{float(row['avg_entry_level']):.4f}` | `{float(row['current_level']):.4f}` | "
+                f"{int(row['holding_days'])} | `{float(row['unrealized_wan_cny']):+,.2f}` | `{row['stop_alert']}` |"
+            )
+    else:
+        lines.append("| - | 当前空仓观望 | - | 0.00% | 0.0 | - | - | - | - | 0 | 0.00 | ON_TRACK |")
+
+    lines.extend([
+        "",
+        "## 8. 最近 25 笔模拟 OMS 开关仓与调仓流水",
+        "",
+        "| 单号 | 日期 | 子仓 | 品种 | 动作 | 原权重 -> 目标权重 | 交易额 (万 CNY) | 成交价/YTM | 滑点 (元) | 已实现盈亏 (万) | 触发原因 |",
+        "|---:|---|---|---|---|---|---:|---:|---:|---:|---|",
+    ])
+    if len(shadow.trades_df):
+        tail_t = shadow.trades_df.tail(25).iloc[::-1]
+        for _, tr in tail_t.iterrows():
+            lines.append(
+                f"| #{int(tr['ticket_id'])} | {tr['date']} | `{tr['sleeve']}` | `{tr['code']}` | **{tr['action']}** | "
+                f"`{float(tr['prev_weight']):+.1%} -> {float(tr['target_weight']):+.1%}` | "
+                f"`{float(tr['trade_notional_cny'])/1e4:+,.1f}` | `{float(tr['exec_level']):.4f}` | "
+                f"`{float(tr['slippage_cny']):,.0f}` | `{float(tr['realized_pnl_cny'])/1e4:+,.2f}` | {tr['reason']} |"
+            )
+    else:
+        lines.append("| - | - | - | - | 无成交记录 | - | - | - | - | - | - |")
+
+    lines.append("")
+    out_path.write_text("\n".join(lines), encoding="utf-8")
+    return out_path
+
+
+def generate_master_daily_brief(
+    panel: MasterFICCPanel,
+    champ: ArchivedMetaAllocator,
+    shadow: ShadowPortfolioRunResult,
+    risk_snap: UnifiedRiskSnapshot,
+    master_weights: pd.DataFrame,
+    risk_cfg: MasterRiskConfig,
+    daily_path: Path,
+    latest_path: Path,
+) -> tuple[Path, Path]:
+    """Write 1-page institutional CIO Daily Brief (Macro Lamp + Shadow NAV + Today's OMS Tickets)."""
+    daily_path.parent.mkdir(parents=True, exist_ok=True)
+    latest_path.parent.mkdir(parents=True, exist_ok=True)
+
+    dr_sim = panel.macro["DR007"].loc[shadow.start_date:shadow.end_date]
+    kpi = _compute_shadow_kpis(shadow, dr_sim, trading_days=risk_cfg.trading_days_per_year)
+    m_last = panel.macro.iloc[-1]
+    as_of = shadow.end_date
+
+    def _mget(col: str, fmt: str = "{:.2f}") -> str:
+        if col not in m_last.index or pd.isna(m_last[col]):
+            return "N/A"
+        return fmt.format(float(m_last[col]))
+
+    # Macro Risk Lamp assessment
+    vix_val = float(m_last.get("VIX", 18.0)) if pd.notna(m_last.get("VIX", np.nan)) else 18.0
+    tier_bp = float(m_last.get("CN_FUNDING_TIER_BP", 15.0)) if pd.notna(m_last.get("CN_FUNDING_TIER_BP", np.nan)) else 15.0
+    if vix_val >= 25.0 or tier_bp >= 40.0:
+        lamp = "红色预警 (防御避险模式: 增配中债/黄金，压降白银/外汇杠杆)"
+    elif vix_val >= 20.0 or tier_bp >= 25.0:
+        lamp = "黄色警戒 (均衡防守: 严控单品种止损与回撤)"
+    else:
+        lamp = "绿色平稳 (全天候风险平价正常运行，积极捕捉跨资产 Carry 与趋势)"
+
+    latest_w = master_weights.reindex(panel.dates).ffill().iloc[-1]
+
+    # Today's & last 5 trading days OMS tickets
+    last_5_dates = set(shadow.nav_history["date"].tail(5).tolist())
+    recent_tickets = shadow.trades_df[shadow.trades_df["date"].isin(last_5_dates)] if len(shadow.trades_df) else pd.DataFrame()
+    today_tickets = shadow.trades_df[shadow.trades_df["date"] == as_of] if len(shadow.trades_df) else pd.DataFrame()
+    alerts = [p for p in shadow.open_positions if p.stop_alert != "ON_TRACK"]
+
+    lines: list[str] = [
+        f"# 大 FICC 统一策略与模拟参照组合每日简报 ({as_of})",
+        "",
+        f"> **中美宏观风险灯**: {lamp}  ",
+        f"> **模拟组合净值 (¥1.00 亿参照基准)**: **`{shadow.final_nav:.4f}`** (`¥{shadow.final_equity_cny/1e8:.4f} 亿` | 成立以来 **`{_fmt_pct(kpi['cum_return'])}`** | 年化 **`{_fmt_pct(kpi['cagr'])}`** | 夏普 **`{kpi['sharpe']:.2f}`** | 最大回撤 **`{_fmt_pct(kpi['max_dd'])}`**)  ",
+        f"> **区间动态盈亏**: 今日 `{_fmt_pct(kpi['ret_1d'])}` (`{_fmt_wan(kpi['pnl_1d_cny'])}`) | 近 5 日 `{_fmt_pct(kpi['ret_5d'])}` | MTD `{_fmt_pct(kpi['ret_mtd'])}` | YTD `{_fmt_pct(kpi['ret_ytd'])}` | 当前回撤 `{_fmt_pct(kpi['cur_dd'])}`",
+        "",
+        "## 1. 中美大 FICC 统一宏观仪表盘",
+        "",
+        "| 维度 | 核心指标 | 最新读数 | 维度 | 核心指标 | 最新读数 |",
+        "|---|---|---:|---|---|---:|",
+        f"| 中国利率 | 10Y 国债 CGB_10Y | `{_mget('CGB_10Y')}%` | 全球利率 | 10Y 美债实际利率 TIPS | `{_mget('US_REAL_10Y')}%` |",
+        f"| 中国超长端 | 30Y 国债 CGB_30Y | `{_mget('CGB_30Y')}%` | 全球美元/恐慌 | DXY / VIX | `{_mget('DXY')}` / `{_mget('VIX')}` |",
+        f"| 中国资金 | DR007 / R007-DR007 分层 | `{_mget('DR007')}%` / `{_mget('CN_FUNDING_TIER_BP', '{:+.1f}')}bp` | 人民币汇率 | USDCNY / 离在岸价差 | `{_mget('USDCNY', '{:.4f}')}` / `{_mget('CNH_CNY_BASIS_BPS', '{:+.1f}')}bp` |",
+        f"| 黄金内外盘 | 沪金溢价 (CNY/g / bps) | `{_mget('AU_PREMIUM_CNY_G', '{:+.2f}')}` / `{_mget('AU_PREMIUM_BPS', '{:+.0f}')}bp` | 白银与比价 | 沪银13%税后溢价 / 金银比 GSR | `{_mget('AG_PREMIUM_BPS', '{:+.0f}')}bp` / `{_mget('GSR', '{:.1f}')}` |",
+        "",
+        "## 2. 五大子仓配置权重、风险预算与关键敞口",
+        "",
+        "| 子仓 | 底层冠军 | 目标权重 | 边际风险贡献 (MRC%) | 样本外累计盈亏 (万) |",
+        "|---|---|---:|---:|---:|",
+    ]
+    for sk in ALL_SLEEVES:
+        pnl_col = f"pnl_{sk}"
+        s_pnl = float(shadow.nav_history[pnl_col].sum()) if pnl_col in shadow.nav_history.columns else 0.0
+        lines.append(
+            f"| {SLEEVE_CN_NAMES[sk]} | `{panel.champion_ids.get(sk, 'N/A')}` | **`{float(latest_w[sk]):.1%}`** | "
+            f"`{risk_snap.sleeve_risk_contrib_pct.get(sk, 0.0):.1f}%` | `{_fmt_wan(s_pnl)}` |"
+        )
+
+    lines.extend([
+        "",
+        f"- **全组合统一风险敞口**: 95% 日 VaR = **`{risk_snap.var95_daily_wan_cny:,.1f}万`** (`{risk_snap.var95_daily_pct:.2%}`) | "
+        f"中债总 DV01 = **`{risk_snap.bond_dv01_wan_per_bp:+,.2f}万/bp`** (等效久期 `{risk_snap.bond_portfolio_duration:.2f}y`) | "
+        f"黄金净 Delta = **`{risk_snap.gold_net_delta_wan_per_1pct:+,.1f}万/1%`** | "
+        f"白银净 Delta = **`{risk_snap.silver_net_delta_wan_per_1pct:+,.1f}万/1%`** | "
+        f"USDCNY 净 Delta = **`{risk_snap.fx_net_usdcny_delta_wan_per_1pct:+,.1f}万/1%`** | "
+        f"保证金占用率 = **`{risk_snap.margin_utilization_pct:.1f}%`**",
+        "",
+        f"## 3. 模拟组合最新开关仓指令 (当日 `{len(today_tickets)}` 笔 / 近 5 日 `{len(recent_tickets)}` 笔)",
+        "",
+    ])
+    if len(recent_tickets):
+        lines.extend([
+            "| 单号 | 日期 | 子仓 | 品种 | 指令动作 | 权重变化 | 交易额 (万) | 成交价/YTM | 原因 |",
+            "|---:|---|---|---|---|---|---:|---:|---|",
+        ])
+        for _, tr in recent_tickets.tail(15).iloc[::-1].iterrows():
+            lines.append(
+                f"| #{int(tr['ticket_id'])} | {tr['date']} | `{tr['sleeve']}` | `{tr['code']}` | **{tr['action']}** | "
+                f"`{float(tr['prev_weight']):+.1%} -> {float(tr['target_weight']):+.1%}` | "
+                f"`{float(tr['trade_notional_cny'])/1e4:+,.1f}` | `{float(tr['exec_level']):.4f}` | {tr['reason']} |"
+            )
+    else:
+        lines.append("- 近 5 个交易日跨仓与底层仓位均处于稳态缓冲带内，**今日无新增调仓指令（维持现有在途持仓）**。")
+
+    lines.extend([
+        "",
+        "## 4. 持仓止盈止损预警与实盘对照指引",
+        "",
+    ])
+    if alerts:
+        for p in alerts:
+            lines.append(
+                f"- **[{p.stop_alert}]** `{p.sleeve}:{p.code}` ({p.cn_name}, {p.direction}) | "
+                f"均价 `{p.avg_entry_level:.4f}` -> 现价 `{p.current_level:.4f}` | 浮盈 `{_fmt_wan(p.unrealized_pnl_cny)}` (持有 {p.holding_days} 日)"
+            )
+    else:
+        lines.append("- 当前所有在途持仓均处于 `ON_TRACK` 正常风控区间，无触发止损/止盈预警。")
+
+    lines.extend([
+        "",
+        "- **如何将您的真实交易组合与本模拟参照系逐日比对**:",
+        "  1. 将实盘每日净值填入 `templates/real_portfolio_nav_template.csv`（两列 `date,real_nav`）。",
+        "  2. 运行命令: `.venv/bin/python src/cli.py compare-real --real-nav-csv templates/real_portfolio_nav_template.csv`",
+        "  3. 自动生成实盘 vs 模拟组合的 **超额 Alpha、年化跟踪误差 (TE)、信息比率 (IR) 与最大相对回撤** 对标诊断报告。",
+        "",
+    ])
+
+    text = "\n".join(lines)
+    daily_path.write_text(text, encoding="utf-8")
+    latest_path.write_text(text, encoding="utf-8")
+    return daily_path, latest_path
+
+
+def generate_real_vs_shadow_report(
+    stats: dict[str, Any],
+    shadow_nav_csv: Path,
+    real_nav_csv: Path,
+    out_path: Path,
+) -> Path:
+    """Write Real-Portfolio vs Shadow-Reference-Portfolio attribution & tracking report."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    alpha_bps = float(stats["active_cum_alpha_bps"])
+    verdict = (
+        "实盘组合领先模拟参照系，主动择时或执行成本控制产生正超额收益。"
+        if alpha_bps >= 0
+        else "实盘组合阶段性落后于模拟参照系，建议复核滑点/执行延迟、仓位偏离度或人工干预对纪律性的损耗。"
+    )
+    lines = [
+        "# 实盘交易组合 vs 大 FICC 模拟参照组合对标诊断报告",
+        "",
+        f"> 模拟参照净值文件: `{shadow_nav_csv}`  ",
+        f"> 实盘净值输入文件: `{real_nav_csv}`  ",
+        f"> 重合比对区间: **`{stats['start_date']}` 至 `{stats['end_date']}`** (共 `{stats['overlap_days']}` 个重合交易日)",
+        "",
+        "| 对标诊断指标 | 实测读数 | 投委会解读 |",
+        "|---|---:|---|",
+        f"| 模拟参照组合区间收益 | **`{stats['shadow_cum_return_pct']:+.3f}%`** | 严格按策略信号机械执行的基准参照系 |",
+        f"| 实盘交易组合区间收益 | **`{stats['real_cum_return_pct']:+.3f}%`** | 实际成交净值表现 |",
+        f"| 区间累计主动超额 (Active Alpha) | **`{stats['active_cum_alpha_bps']:+.1f} bps`** | 实盘相对模拟参照系的累计收益差 |",
+        f"| 年化主动超额收益率 | **`{stats['annualized_active_alpha_pct']:+.3f}%`** | 折算年化主动增厚/拖累 |",
+        f"| 年化跟踪误差 (Tracking Error) | **`{stats['annualized_tracking_error_pct']:.3f}%`** | 实盘相对模型信号的偏离波动度 |",
+        f"| 信息比率 (Information Ratio) | **`{stats['information_ratio']:.3f}`** | 单位主动偏离风险换取的超额收益效率 |",
+        f"| 最大相对回撤 (Real / Shadow) | **`{stats['max_relative_drawdown_pct']:+.3f}%`** | 实盘跑输模拟参照系的最大阶段性落差 |",
+        "",
+        f"## 诊断结论",
+        "",
+        f"- {verdict}",
+        "",
+    ]
+    out_path.write_text("\n".join(lines), encoding="utf-8")
+    return out_path
