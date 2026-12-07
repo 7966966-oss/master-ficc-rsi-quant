@@ -1,4 +1,4 @@
-"""Unified Institutional FICC Risk Engine: VaR/CVaR, Factor Greeks, Cross-FICC Stress & Real-vs-Shadow Compare."""
+"""Unified Institutional FICC Risk Engine: VaR/CVaR, CN+US Bond DV01, Metal/FX Greeks, 6-Sleeve Stress & Real-vs-Shadow Compare."""
 
 from __future__ import annotations
 
@@ -22,9 +22,14 @@ class UnifiedFICCStressResult:
     description: str
     pnl_pct: float
     pnl_wan_cny: float
-    bond_pnl_wan: float
+    cn_bond_pnl_wan: float
+    ust_pnl_wan: float
     metal_pnl_wan: float
     fx_pnl_wan: float
+
+    @property
+    def bond_pnl_wan(self) -> float:
+        return self.cn_bond_pnl_wan + self.ust_pnl_wan
 
 
 @dataclass(frozen=True)
@@ -35,8 +40,12 @@ class UnifiedRiskSnapshot:
     cvar95_daily_wan_cny: float
     var99_daily_pct: float
     var99_daily_wan_cny: float
-    bond_dv01_wan_per_bp: float
-    bond_portfolio_duration: float
+    bond_dv01_wan_per_bp: float           # China Bond DV01 (万元/bp)
+    bond_portfolio_duration: float        # China Bond effective duration (years)
+    ust_dv01_wan_per_bp: float            # US Treasury DV01 (万元/bp)
+    ust_portfolio_duration: float         # US Treasury effective duration (years)
+    total_bond_dv01_wan_per_bp: float     # Combined CN + US Bond DV01 (万元/bp)
+    total_bond_portfolio_duration: float  # Combined CN + US Bond effective duration (years)
     gold_net_delta_wan_per_1pct: float
     silver_net_delta_wan_per_1pct: float
     fx_net_usdcny_delta_wan_per_1pct: float
@@ -54,7 +63,7 @@ def compute_unified_ficc_risk(
     master_weights_latest: pd.Series,
     risk: MasterRiskConfig,
 ) -> UnifiedRiskSnapshot:
-    """Compute portfolio VaR/CVaR, cross-asset Greeks, Marginal Risk Contribution & 4 unified stress scenarios."""
+    """Compute portfolio VaR/CVaR, CN+US Bond DV01, cross-asset Greeks, MRC% & 4 unified stress scenarios."""
     eq = max(shadow.final_equity_cny, 1.0)
     r_series = shadow.nav_history["daily_return"].dropna().to_numpy(dtype=float)
 
@@ -69,8 +78,8 @@ def compute_unified_ficc_risk(
         var99 = float(norm.ppf(0.99) * sd)
         cvar95 = var95 * 1.25
 
-    # Unified Cross-Asset Factor Greeks from live open positions book
-    bond_dv01_cny = 0.0
+    cn_bond_dv01_cny = 0.0
+    ust_dv01_cny = 0.0
     gold_net_cny = 0.0
     silver_net_cny = 0.0
     usdcny_net_cny = 0.0
@@ -83,8 +92,12 @@ def compute_unified_ficc_risk(
         gross_cny += abs(pos.notional_cny)
         if pos.domain == "cn_bond":
             dur = float(meta.get("mod_duration", 5.0))
-            bond_dv01_cny += pos.notional_cny * dur * 0.0001
+            cn_bond_dv01_cny += pos.notional_cny * dur * 0.0001
             margin_cny += abs(pos.notional_cny) * (1.0 if (not meta.get("is_futures") and pos.sleeve == "cn_bond_pm") else 0.45)
+        elif pos.domain == "us_treasury":
+            dur = float(meta.get("mod_duration", 7.9))
+            ust_dv01_cny += pos.notional_cny * dur * 0.0001
+            margin_cny += abs(pos.notional_cny) * SLEEVE_MARGIN_REQUIREMENT["us_treasury"]
         elif pos.code in ("XAU_USD", "SHFE_AU"):
             gold_net_cny += pos.notional_cny
             margin_cny += abs(pos.notional_cny) * SLEEVE_MARGIN_REQUIREMENT["gold"]
@@ -98,7 +111,7 @@ def compute_unified_ficc_risk(
             g10_gross_cny += abs(pos.notional_cny)
             margin_cny += abs(pos.notional_cny) * SLEEVE_MARGIN_REQUIREMENT["fx"]
 
-    # 5x5 Cross-Sleeve Correlation Matrix & Marginal Risk Contribution (Component Volatility) over shadow window
+    # 6x6 Cross-Sleeve Correlation Matrix & Marginal Risk Contribution over shadow window
     s_ret_win = panel.sleeve_returns_cny.loc[shadow.start_date : shadow.end_date][list(ALL_SLEEVES)].fillna(0.0)
     corr_mat = s_ret_win.corr().fillna(0.0)
     cov_ann = (s_ret_win.cov().fillna(0.0) * risk.trading_days_per_year).to_numpy(dtype=float)
@@ -110,11 +123,12 @@ def compute_unified_ficc_risk(
         for i, sk in enumerate(ALL_SLEEVES):
             mrc_dict[sk] = float((comp_var[i] / port_var) * 100.0)
     else:
+        eq_share = 100.0 / len(ALL_SLEEVES)
         for sk in ALL_SLEEVES:
-            mrc_dict[sk] = 20.0
+            mrc_dict[sk] = eq_share
 
-    # 4 Simultaneous Cross-FICC Tail Stress Scenarios (Bonds + Gold + Silver + FX hit together!)
     stresses = _run_unified_stress_tests(shadow.open_positions, panel.instrument_meta, eq)
+    tot_bond_dv01_cny = cn_bond_dv01_cny + ust_dv01_cny
 
     return UnifiedRiskSnapshot(
         var95_daily_pct=var95,
@@ -123,8 +137,12 @@ def compute_unified_ficc_risk(
         cvar95_daily_wan_cny=(cvar95 * eq) / 1e4,
         var99_daily_pct=var99,
         var99_daily_wan_cny=(var99 * eq) / 1e4,
-        bond_dv01_wan_per_bp=bond_dv01_cny / 1e4,
-        bond_portfolio_duration=(bond_dv01_cny / 0.0001) / eq,
+        bond_dv01_wan_per_bp=cn_bond_dv01_cny / 1e4,
+        bond_portfolio_duration=(cn_bond_dv01_cny / 0.0001) / eq,
+        ust_dv01_wan_per_bp=ust_dv01_cny / 1e4,
+        ust_portfolio_duration=(ust_dv01_cny / 0.0001) / eq,
+        total_bond_dv01_wan_per_bp=tot_bond_dv01_cny / 1e4,
+        total_bond_portfolio_duration=(tot_bond_dv01_cny / 0.0001) / eq,
         gold_net_delta_wan_per_1pct=(gold_net_cny * 0.01) / 1e4,
         silver_net_delta_wan_per_1pct=(silver_net_cny * 0.01) / 1e4,
         fx_net_usdcny_delta_wan_per_1pct=(usdcny_net_cny * 0.01) / 1e4,
@@ -142,36 +160,36 @@ def _run_unified_stress_tests(
     inst_meta: dict[str, dict[str, Any]],
     equity_cny: float,
 ) -> list[UnifiedFICCStressResult]:
-    # Each scenario defines: bond yield shock (bp: rates_bp, credit_bp) + metal/FX return shocks
-    specs: list[tuple[str, str, float, float, dict[str, float]]] = [
+    # Each scenario: (name, desc, cn_rates_bp, cn_credit_bp, ust_bp, metal_fx_shocks)
+    specs: list[tuple[str, str, float, float, float, dict[str, float]]] = [
         (
             "联合情景1: 2020.03 全球美元流动性危机",
-            "美盘恐慌(金-5%/银-14%/AUD-7%/JPY+3.5%/USDCNY+1.8%) + 中债避险下行(利率-15bp/信用+10bp)",
-            -15.0, +10.0,
+            "美债避险大涨(-45bp) + 中债利率-15bp/信用+10bp + 恐慌抛售(金-5%/银-14%/AUD-7%/USDCNY+1.8%)",
+            -15.0, +10.0, -45.0,
             {"XAU_USD": -0.050, "SHFE_AU": -0.035, "XAG_USD": -0.140, "SHFE_AG": -0.125,
              "USDCNY": +0.018, "USDCNH": +0.022, "EURUSD": -0.025, "USDJPY": -0.035,
              "GBPUSD": -0.055, "AUDUSD": -0.070, "USDCAD": +0.045, "USDCHF": -0.020},
         ),
         (
             "联合情景2: 2022.11 国内理财赎回债市负反馈",
-            "中债利率+20bp / 信用与二永+45bp + 黄金白银避险+1.5% + USDCNY+1.0%",
-            +20.0, +45.0,
+            "中债利率+20bp/信用二永+45bp + 美债温和下行-10bp + 黄金白银+1.5% + USDCNY+1.0%",
+            +20.0, +45.0, -10.0,
             {"XAU_USD": +0.015, "SHFE_AU": +0.025, "XAG_USD": +0.015, "SHFE_AG": +0.025,
              "USDCNY": +0.010, "USDCNH": +0.013, "EURUSD": -0.005, "USDJPY": +0.005,
              "GBPUSD": -0.005, "AUDUSD": -0.012, "USDCAD": +0.006, "USDCHF": +0.004},
         ),
         (
             "联合情景3: 2024.08 日元套息交易踩踏",
-            "USDJPY-5.5% / 银-6.5% / 金-2.0% / AUD-4.0% / USDCNY-1.0% + 中债避险-8bp",
-            -8.0, +5.0,
+            "美债避险-30bp + 中债-8bp + USDJPY-5.5%/银-6.5%/金-2.0%/AUD-4.0%/USDCNY-1.0%",
+            -8.0, +5.0, -30.0,
             {"XAU_USD": -0.020, "SHFE_AU": -0.028, "XAG_USD": -0.065, "SHFE_AG": -0.072,
              "USDCNY": -0.010, "USDCNH": -0.012, "EURUSD": +0.012, "USDJPY": -0.055,
              "GBPUSD": -0.015, "AUDUSD": -0.040, "USDCAD": +0.015, "USDCHF": -0.035},
         ),
         (
             "联合情景4: 美联储超预期鹰派 + 人民币急贬",
-            "TIPS+35bp / 金-4% / 银-7.5% / USDCNY+2.0%(沪金沪银获汇兑缓冲) + 中债+5bp",
-            +5.0, +8.0,
+            "美债急跌(+35bp) + 中债+5bp + 金-4%/银-7.5% + USDCNY+2.0%(沪金沪银获汇兑缓冲)",
+            +5.0, +8.0, +35.0,
             {"XAU_USD": -0.040, "SHFE_AU": -0.020, "XAG_USD": -0.075, "SHFE_AG": -0.055,
              "USDCNY": +0.020, "USDCNH": +0.024, "EURUSD": -0.028, "USDJPY": +0.032,
              "GBPUSD": -0.025, "AUDUSD": -0.030, "USDCAD": +0.022, "USDCHF": +0.024},
@@ -179,26 +197,29 @@ def _run_unified_stress_tests(
     ]
 
     out: list[UnifiedFICCStressResult] = []
-    for name, desc, rates_bp, credit_bp, mfx_shocks in specs:
-        b_pnl = m_pnl = f_pnl = 0.0
+    for name, desc, rates_bp, credit_bp, ust_bp, mfx_shocks in specs:
+        cn_b_pnl = ust_pnl = m_pnl = f_pnl = 0.0
         for pos in open_positions:
             meta = inst_meta.get(pos.code, {})
             if pos.domain == "cn_bond":
                 dur = float(meta.get("mod_duration", 5.0))
                 is_cr = meta.get("asset_class", "") in ("credit_mtn", "credit_lgfv", "bank_t2")
                 dy_bp = credit_bp if is_cr else rates_bp
-                # Exact first-order price shock = -Duration * dy
-                b_pnl += pos.notional_cny * (-dur * (dy_bp / 10_000.0))
+                cn_b_pnl += pos.notional_cny * (-dur * (dy_bp / 10_000.0))
+            elif pos.domain == "us_treasury":
+                dur = float(meta.get("mod_duration", 7.9))
+                ust_pnl += pos.notional_cny * (-dur * (ust_bp / 10_000.0))
             elif pos.code in ("XAU_USD", "SHFE_AU", "XAG_USD", "SHFE_AG"):
                 m_pnl += pos.notional_cny * mfx_shocks.get(pos.code, 0.0)
             else:
                 f_pnl += pos.notional_cny * mfx_shocks.get(pos.code, 0.0)
-        tot = b_pnl + m_pnl + f_pnl
+        tot = cn_b_pnl + ust_pnl + m_pnl + f_pnl
         out.append(UnifiedFICCStressResult(
             name=name, description=desc,
             pnl_pct=tot / max(equity_cny, 1.0),
             pnl_wan_cny=tot / 1e4,
-            bond_pnl_wan=b_pnl / 1e4,
+            cn_bond_pnl_wan=cn_b_pnl / 1e4,
+            ust_pnl_wan=ust_pnl / 1e4,
             metal_pnl_wan=m_pnl / 1e4,
             fx_pnl_wan=f_pnl / 1e4,
         ))
@@ -209,7 +230,7 @@ def compare_real_vs_shadow(
     shadow_nav_csv: Path,
     real_nav_csv: Path,
 ) -> dict[str, Any]:
-    """Benchmark a real trading portfolio's daily NAV against the Shadow Reference Portfolio."""
+    """Benchmark a real trading portfolio's daily/weekly/monthly NAV against the Shadow Reference Portfolio."""
     sh = pd.read_csv(shadow_nav_csv)
     sh["date"] = pd.to_datetime(sh["date"])
     sh = sh.set_index("date").sort_index()
@@ -233,7 +254,6 @@ def compare_real_vs_shadow(
     rl_r = rl_nav.pct_change(fill_method=None).dropna()
     active_r = rl_r - sh_r
 
-    # Adapt annualization frequency to actual observation cadence (daily ~250, weekly ~52, monthly ~12)
     elapsed_years = max((common[-1] - common[0]).days / 365.25, 1.0 / 250.0)
     periods_per_year = float(np.clip(len(active_r) / elapsed_years, 1.0, 252.0))
 

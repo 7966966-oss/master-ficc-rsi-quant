@@ -1,0 +1,216 @@
+{
+  "champion": {
+    "family": "macro_regime",
+    "spec": {
+      "strategy_id": "ust_macro_flight_to_quality",
+      "name": "美债宏观避险盾 (VIX 恐慌增配久期 + 实际利率价值回归)",
+      "family": "macro_regime",
+      "hypothesis": "当全球风险偏好骤降（VIX 上行）或美债实际利率显著高于均衡水平时战略做多 5Y/10Y 美债避险；低波动加息通胀期反向空头保护组合。",
+      "code": "\ndef generate_weights(panel, params):\n    vthr = float(params.get(\"vix_thr\", 21.0))\n    tw = int(params.get(\"trend_w\", 45))\n    ra = float(params.get(\"real_anchor\", 1.60))\n    sc = float(params.get(\"scale\", 0.95))\n    rf = int(params.get(\"rebal_freq\", 7))\n    buf = float(params.get(\"buf\", 0.14))\n\n    vix = panel.macro[\"VIX\"]\n    real10 = panel.macro[\"US_REAL_10Y\"]\n    y10 = panel.yields[\"UST_10Y\"]\n    vix_sig = np.tanh((vix - vthr) / 6.0)\n    val_sig = np.tanh((real10 - ra) / 0.85)\n    tr_sig = np.tanh(-(y10 - y10.rolling(tw, min_periods=15).mean()) / 0.30)\n\n    comb = np.clip(0.45 * tr_sig + 0.35 * vix_sig + 0.20 * val_sig, -1.0, 1.0)\n    inv_d = inv_dur_weights()\n    w = pd.DataFrame(0.0, index=panel.dates, columns=list(UST_CODES))\n    for c in UST_CODES:\n        w[c] = comb * float(inv_d[c]) * sc * 1.40\n    return rebal_buffer(w, freq=rf, buf_l1=buf)\n",
+      "params": {
+        "vix_thr": 21.0,
+        "trend_w": 45,
+        "real_anchor": 1.6,
+        "scale": 0.95,
+        "rebal_freq": 7,
+        "buf": 0.14
+      },
+      "generation": 0,
+      "parent_id": null,
+      "mutation_note": "seed"
+    },
+    "dev_sharpe": -0.10626836393952513,
+    "wf_sharpe": 0.7545256839386065,
+    "wf_2x_sharpe": 0.7269340995264821,
+    "wf_cagr": 0.016923060930727374,
+    "wf_vol": 0.022579297077219035,
+    "wf_max_dd": -0.024926368173552205,
+    "wf_dsr_prob": 0.7560099018675575,
+    "plateau_retention": 0.9241984236069172,
+    "fitness_score": 0.6362511642530468,
+    "promoted": true
+  },
+  "elites": [
+    {
+      "family": "macro_regime",
+      "spec": {
+        "strategy_id": "ust_macro_flight_to_quality",
+        "name": "美债宏观避险盾 (VIX 恐慌增配久期 + 实际利率价值回归)",
+        "family": "macro_regime",
+        "hypothesis": "当全球风险偏好骤降（VIX 上行）或美债实际利率显著高于均衡水平时战略做多 5Y/10Y 美债避险；低波动加息通胀期反向空头保护组合。",
+        "code": "\ndef generate_weights(panel, params):\n    vthr = float(params.get(\"vix_thr\", 21.0))\n    tw = int(params.get(\"trend_w\", 45))\n    ra = float(params.get(\"real_anchor\", 1.60))\n    sc = float(params.get(\"scale\", 0.95))\n    rf = int(params.get(\"rebal_freq\", 7))\n    buf = float(params.get(\"buf\", 0.14))\n\n    vix = panel.macro[\"VIX\"]\n    real10 = panel.macro[\"US_REAL_10Y\"]\n    y10 = panel.yields[\"UST_10Y\"]\n    vix_sig = np.tanh((vix - vthr) / 6.0)\n    val_sig = np.tanh((real10 - ra) / 0.85)\n    tr_sig = np.tanh(-(y10 - y10.rolling(tw, min_periods=15).mean()) / 0.30)\n\n    comb = np.clip(0.45 * tr_sig + 0.35 * vix_sig + 0.20 * val_sig, -1.0, 1.0)\n    inv_d = inv_dur_weights()\n    w = pd.DataFrame(0.0, index=panel.dates, columns=list(UST_CODES))\n    for c in UST_CODES:\n        w[c] = comb * float(inv_d[c]) * sc * 1.40\n    return rebal_buffer(w, freq=rf, buf_l1=buf)\n",
+        "params": {
+          "vix_thr": 21.0,
+          "trend_w": 45,
+          "real_anchor": 1.6,
+          "scale": 0.95,
+          "rebal_freq": 7,
+          "buf": 0.14
+        },
+        "generation": 0,
+        "parent_id": null,
+        "mutation_note": "seed"
+      },
+      "dev_sharpe": -0.10626836393952513,
+      "wf_sharpe": 0.7545256839386065,
+      "wf_2x_sharpe": 0.7269340995264821,
+      "wf_cagr": 0.016923060930727374,
+      "wf_vol": 0.022579297077219035,
+      "wf_max_dd": -0.024926368173552205,
+      "wf_dsr_prob": 0.7560099018675575,
+      "plateau_retention": 0.9241984236069172,
+      "fitness_score": 0.6362511642530468,
+      "promoted": true
+    },
+    {
+      "family": "duration_trend",
+      "spec": {
+        "strategy_id": "ust_g2_2_rebal_t",
+        "name": "美债多空久期趋势 + 期限利差 Carry 策略 [G1] [G2]",
+        "family": "duration_trend",
+        "hypothesis": "美债利率具备强周期趋势性（加息熊市做空久期、降息/衰退牛市做多久期），叠加 3M-10Y 曲线 Carry 过滤与等 DV01 分散配置。；[G1] rebal_throttle 调优。；[G2] rebal_throttle 调优。",
+        "code": "\ndef generate_weights(panel, params):\n    fw = int(params.get(\"fast_w\", 20))\n    sw = int(params.get(\"slow_w\", 65))\n    cw = float(params.get(\"carry_wt\", 0.25))\n    sc = float(params.get(\"scale\", 0.95))\n    rf = int(params.get(\"rebal_freq\", 5))\n    buf = float(params.get(\"buf\", 0.14))\n\n    y = panel.yields\n    r3m = panel.short_rate_3m\n    inv_d = inv_dur_weights()\n    w = pd.DataFrame(0.0, index=panel.dates, columns=list(UST_CODES))\n    for c in UST_CODES:\n        # Yield drop => positive bond price trend\n        dy_fast = -(y[c] - y[c].rolling(fw, min_periods=max(8, fw // 2)).mean())\n        dy_slow = -(y[c] - y[c].rolling(sw, min_periods=max(15, sw // 2)).mean())\n        ysd = y[c].diff().rolling(40, min_periods=15).std().clip(lower=0.02)\n        trend_sig = np.tanh((0.55 * dy_fast + 0.45 * dy_slow) / (ysd * 8.0))\n        carry_sig = np.tanh((y[c] - r3m) / 1.25)\n        sig = np.clip(trend_sig + cw * carry_sig, -1.0, 1.0)\n        w[c] = sig * float(inv_d[c]) * sc * 1.45\n    return rebal_buffer(w, freq=rf, buf_l1=buf)\n",
+        "params": {
+          "fast_w": 20,
+          "slow_w": 65,
+          "carry_wt": 0.25,
+          "scale": 0.95,
+          "rebal_freq": 7,
+          "buf": 0.16
+        },
+        "generation": 2,
+        "parent_id": "ust_g1_2_rebal_t",
+        "mutation_note": "rebal_throttle"
+      },
+      "dev_sharpe": 0.4199267301850944,
+      "wf_sharpe": 0.5254347359730615,
+      "wf_2x_sharpe": 0.4818242219950001,
+      "wf_cagr": 0.011079930923472592,
+      "wf_vol": 0.021406950294429905,
+      "wf_max_dd": -0.014791055641074635,
+      "wf_dsr_prob": 0.5160203998751847,
+      "plateau_retention": 0.9637489496163405,
+      "fitness_score": 0.6008520299477987,
+      "promoted": true
+    }
+  ],
+  "history": [
+    {
+      "id": "ust_duration_trend_carry",
+      "family": "duration_trend",
+      "ok": true,
+      "prom": false,
+      "fit": 0.25346835285137687,
+      "wf_sr": -0.02426726460891727,
+      "dev_sr": 0.5559293728797675
+    },
+    {
+      "id": "ust_curve_steepener_rv",
+      "family": "curve_rv",
+      "ok": true,
+      "prom": false,
+      "fit": 0.1084782197194436,
+      "wf_sr": -0.1297330473799065,
+      "dev_sr": 0.3463206407048542
+    },
+    {
+      "id": "ust_macro_flight_to_quality",
+      "family": "macro_regime",
+      "ok": true,
+      "prom": true,
+      "fit": 0.6362511642530468,
+      "wf_sr": 0.7545256839386065,
+      "dev_sr": -0.10626836393952513
+    },
+    {
+      "id": "ust_adaptive_carry_momentum",
+      "family": "carry_momentum",
+      "ok": true,
+      "prom": false,
+      "fit": 0.3943959929925268,
+      "wf_sr": 0.2382224640140306,
+      "dev_sr": 0.1861809058486736
+    },
+    {
+      "id": "ust_g1_0_window_",
+      "family": "macro_regime",
+      "ok": true,
+      "prom": true,
+      "fit": 0.5452484323318697,
+      "wf_sr": 0.6733618441559287,
+      "dev_sr": -0.20939850089485224
+    },
+    {
+      "id": "ust_g1_1_scale_t",
+      "family": "carry_momentum",
+      "ok": true,
+      "prom": false,
+      "fit": 0.4044391382847681,
+      "wf_sr": 0.3196888265745149,
+      "dev_sr": 0.2332731698549804
+    },
+    {
+      "id": "ust_g1_2_rebal_t",
+      "family": "duration_trend",
+      "ok": true,
+      "prom": false,
+      "fit": 0.37708989497332035,
+      "wf_sr": 0.18923327386799563,
+      "dev_sr": 0.5633952842667445
+    },
+    {
+      "id": "ust_g2_0_window_",
+      "family": "macro_regime",
+      "ok": true,
+      "prom": true,
+      "fit": 0.5729642610558292,
+      "wf_sr": 0.6844228610086948,
+      "dev_sr": -0.14645170678339886
+    },
+    {
+      "id": "ust_g2_1_window_",
+      "family": "carry_momentum",
+      "ok": true,
+      "prom": false,
+      "fit": 0.4344828887072769,
+      "wf_sr": 0.3427391343719199,
+      "dev_sr": 0.2117082481395347
+    },
+    {
+      "id": "ust_g2_2_rebal_t",
+      "family": "duration_trend",
+      "ok": true,
+      "prom": true,
+      "fit": 0.6008520299477987,
+      "wf_sr": 0.5254347359730615,
+      "dev_sr": 0.4199267301850944
+    },
+    {
+      "id": "ust_g3_0_window_",
+      "family": "macro_regime",
+      "ok": true,
+      "prom": true,
+      "fit": 0.5740879599537786,
+      "wf_sr": 0.6896329348662514,
+      "dev_sr": -0.14206512947005925
+    },
+    {
+      "id": "ust_g3_1_carry_t",
+      "family": "duration_trend",
+      "ok": true,
+      "prom": true,
+      "fit": 0.5148574816838495,
+      "wf_sr": 0.3799623512726231,
+      "dev_sr": 0.45364027465452406
+    },
+    {
+      "id": "ust_g3_2_scale_t",
+      "family": "carry_momentum",
+      "ok": true,
+      "prom": false,
+      "fit": 0.4280298483524916,
+      "wf_sr": 0.2976960823993193,
+      "dev_sr": 0.26057227665289856
+    }
+  ]
+}

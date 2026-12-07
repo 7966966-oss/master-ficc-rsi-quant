@@ -1,0 +1,6 @@
+date,asset_class_cn,sub_category_cn,report_group,sleeve,code,cn_name,action,prev_direction,new_direction,prev_weight_pct,new_weight_pct,delta_weight_pct,prev_notional_wan,new_notional_wan,trade_notional_wan,prev_level,new_level,level_unit,daily_mtm_pnl_wan,daily_carry_wan,daily_realized_pnl_wan,daily_slippage_cny,net_daily_pnl_wan,reason
+2026-12-01,外汇类,G10 交叉外汇,外汇,fx,USDCHF,美元兑瑞郎 (USD/CHF),TRIM,LONG,LONG,6.725,5.933,-0.792,745.76,659.11,-91.11,0.83657,0.84143,FX,4.455,0.123,3.34,163.99,4.439,信号收敛减仓 (+6.8% -> +5.9%)
+2026-12-01,贵金属-白银类,内盘沪银 (SHFE AG),贵金属-白银,silver,SHFE_AG,内盘沪银 (SHFE AG 主力),ADD,SHORT,SHORT,-0.685,-2.001,-1.317,-75.9,-222.33,-147.63,10546.0,10378.0,CNY,1.21,-0.0,0.0,1107.26,1.099,信号增强加仓 (-0.7% -> -2.0%)
+2026-12-01,贵金属-白银类,外盘白银 (COMEX SI),贵金属-白银,silver,XAG_USD,外盘白银 (COMEX SI / 伦敦银),CLOSE,SHORT,FLAT,-1.244,0.0,1.244,-137.89,0.0,137.51,42.918,42.798,USD,0.386,-0.0,-5.685,825.04,0.304,策略信号平仓离场 (持有 7 日)
+2026-12-07,贵金属-黄金类,内盘沪金 (SHFE AU),贵金属-黄金,gold,SHFE_AU,内盘沪金 (SHFE AU 主力),FLIP_TO_LONG,SHORT,LONG,-6.4,15.367,21.767,-712.88,1711.46,2423.7,784.26,784.26,CNY,0.635,-0.0,19.039,8482.96,-0.213,信号反转反手 (-6.4% -> +15.4%)
+2026-12-07,贵金属-黄金类,外盘黄金 (COMEX GC),贵金属-黄金,gold,XAU_USD,外盘黄金 (COMEX GC / 伦敦金),FLIP_TO_SHORT,LONG,SHORT,1.963,-17.626,-19.588,218.62,-1963.0,-2182.39,3783.30005,3796.6001,USD,0.768,0.0,7.502,5455.97,0.223,信号反转反手 (+2.0% -> -17.6%)

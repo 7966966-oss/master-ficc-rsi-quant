@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import numpy as np
 import pandas as pd
 
-from src.data.bridge import MasterFICCPanel
+if TYPE_CHECKING:
+    from src.data.bridge import MasterFICCPanel
 
 FORBIDDEN_IMPORTS = {"os", "sys", "subprocess", "socket", "urllib", "requests", "http", "pathlib", "pickle", "ctypes", "builtins"}
 FORBIDDEN_CALLS = {"eval", "exec", "compile", "__import__", "open", "getattr", "setattr", "globals", "locals"}

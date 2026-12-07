@@ -1,4 +1,4 @@
-"""Institutional CIO Reports for Unified Master FICC RSI & Shadow Reference Portfolio."""
+"""Institutional CIO Reports for Unified 6-Sleeve Master FICC RSI (incl. US Treasury) & Shadow Reference Portfolio."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from config import ALL_SLEEVES, MasterRiskConfig, SLEEVE_CN_NAMES, SleeveId
+from config import ALL_SLEEVES, MasterRiskConfig, REPORT_GROUP_ORDER, SLEEVE_CN_NAMES
 from src.data.bridge import MasterFICCPanel
 from src.engine.allocator_backtester import MasterBacktestTrace, compute_master_metrics
 from src.portfolio.risk_engine import UnifiedRiskSnapshot
@@ -72,7 +72,6 @@ def _compute_shadow_kpis(shadow: ShadowPortfolioRunResult, dr007: pd.Series, tra
     cur_dd = float(dd.iloc[-1])
     calmar = float(cagr / abs(max_dd)) if abs(max_dd) > 1e-6 else 0.0
 
-    # Window returns: Today, 5D, MTD, YTD
     last_dt = df.index[-1]
     ret_1d = float(r.iloc[-1])
     pnl_1d = float(df["daily_pnl_cny"].iloc[-1])
@@ -118,6 +117,55 @@ def _compute_shadow_kpis(shadow: ShadowPortfolioRunResult, dr007: pd.Series, tra
     }
 
 
+def _render_category_summary_table(cat_df: pd.DataFrame) -> list[str]:
+    lines = [
+        "| 资产分类 / 子类 | 持仓笔数 | 净权重 | 总权重 | 净名义本金 (万) | 总名义本金 (万) | 核心风险敏感度 | 浮动盈亏 (万) | 累计 Carry (万) |",
+        "|---|---:|---:|---:|---:|---:|---|---:|---:|",
+    ]
+    for _, row in cat_df.iterrows():
+        lvl = str(row["level"])
+        name = str(row["category_name"])
+        bold = lvl in ("asset_class_subtotal", "portfolio_total")
+        n_disp = f"**{name}**" if bold else name
+        lines.append(
+            f"| {n_disp} | {int(row['position_count'])} | "
+            f"`{float(row['net_weight_pct']):+.2f}%` | `{float(row['gross_weight_pct']):.2f}%` | "
+            f"`{float(row['net_notional_wan']):+,.1f}` | `{float(row['gross_notional_wan']):,.1f}` | "
+            f"{row['risk_sensitivity']} | `{float(row['unrealized_pnl_wan']):+,.2f}` | "
+            f"`{float(row['carry_accrued_wan']):+,.2f}` |"
+        )
+    return lines
+
+
+def _render_grouped_positions_sections(pos_df: pd.DataFrame) -> list[str]:
+    lines: list[str] = []
+    if len(pos_df) == 0:
+        lines.append("- 当前空仓观望，无在途持仓。")
+        return lines
+
+    for grp in REPORT_GROUP_ORDER:
+        sub = pos_df[pos_df["report_group"] == grp]
+        lines.append(f"#### 【{grp}】({len(sub)} 笔持仓)")
+        lines.append("")
+        if len(sub) == 0:
+            lines.append("- 当前该大类无活跃持仓。")
+            lines.append("")
+            continue
+        lines.extend([
+            "| 子类 | 子仓 | 品种 | 方向 | 净权重 | 名义本金 (万) | 实盘折算数量 | 核心风险 | 均价/均YTM | 最新价/YTM | 持仓日 | 浮盈 (万) | 预警 |",
+            "|---|---|---|---|---:|---:|---|---|---:|---:|---:|---:|---|",
+        ])
+        for _, r in sub.iterrows():
+            lines.append(
+                f"| {r['sub_category_cn']} | `{r['sleeve']}` | `{r['code']}` {r['cn_name']} | **{r['direction']}** | "
+                f"`{float(r['weight_pct']):+.2f}%` | `{float(r['notional_wan_cny']):+,.1f}` | {r['quantity_desc']} | "
+                f"{r['risk_sensitivity']} | `{float(r['avg_entry_level']):.4f}` | `{float(r['current_level']):.4f}` | "
+                f"{int(r['holding_days'])} | `{float(r['unrealized_wan_cny']):+,.2f}` | `{r['stop_alert']}` |"
+            )
+        lines.append("")
+    return lines
+
+
 def generate_master_rsi_report(
     panel: MasterFICCPanel,
     rsi: MasterMetaRSI,
@@ -132,21 +180,34 @@ def generate_master_rsi_report(
     dr_wf = panel.macro["DR007"].loc[wf_start:wf_end]
 
     lines: list[str] = [
-        "# 大 FICC 统一元配置 RSI 进化报告 (Layer-2 Meta-Allocator)",
+        "# 大 FICC 统一元配置 RSI 进化报告 (6子仓: 中债 + 美债 + 黄金 + 白银 + 外汇)",
         "",
         f"> 生成时间 (UTC): `{datetime.now(timezone.utc).isoformat(timespec='seconds')}`  ",
         f"> 数据联邦源: `{panel.source}`  ",
         f"> 进化严格隔离窗: **Dev (`<= 2022-12-30`) + Walk-Forward (`{wf_start} ~ {wf_end}`)**（`>= 2025-01-01` 模拟实盘窗物理不可见）",
         "",
-        "## 1. 三层联邦大 FICC 架构与底层 5 子仓冠军",
+        "## 1. 三层联邦大 FICC 架构与底层 6 子仓冠军",
         "",
-        "| 子仓代码 | 业务定位 | 底层引擎 | 活跃冠军策略 ID | 保证金占用率 |",
-        "|---|---|---|---|---|",
+        "| 资产大类 | 子仓代码 | 业务定位 | 底层引擎 | 活跃冠军策略 ID | 保证金占用率 |",
+        "|---|---|---|---|---|---|",
     ]
-    margin_disp = {"cn_bond_pm": "100% (现券本金)", "cn_bond_rv": "45% (现券+国债期货)", "gold": "12% (内外盘期货)", "silver": "15% (内外盘期货)", "fx": "8% (机构外汇保证金)"}
-    engine_disp = {"cn_bond_pm": "cn-bond-rsi-quant", "cn_bond_rv": "cn-bond-rsi-quant", "gold": "global-ficc-rsi-quant", "silver": "global-ficc-rsi-quant", "fx": "global-ficc-rsi-quant"}
+    cls_disp = {
+        "cn_bond_pm": "债券类 (中债)", "cn_bond_rv": "债券类 (中债)", "us_treasury": "债券类 (美债)",
+        "gold": "贵金属-黄金类", "silver": "贵金属-白银类", "fx": "外汇类",
+    }
+    margin_disp = {
+        "cn_bond_pm": "100% (现券本金)", "cn_bond_rv": "45% (现券+国债期货)", "us_treasury": "8% (CME美债期货)",
+        "gold": "12% (内外盘期货)", "silver": "15% (内外盘期货)", "fx": "8% (机构外汇保证金)",
+    }
+    engine_disp = {
+        "cn_bond_pm": "cn-bond-rsi-quant", "cn_bond_rv": "cn-bond-rsi-quant", "us_treasury": "native src/us_treasury",
+        "gold": "global-ficc-rsi-quant", "silver": "global-ficc-rsi-quant", "fx": "global-ficc-rsi-quant",
+    }
     for sk in ALL_SLEEVES:
-        lines.append(f"| `{sk}` | {SLEEVE_CN_NAMES[sk]} | `{engine_disp[sk]}` | `{panel.champion_ids.get(sk, 'N/A')}` | {margin_disp[sk]} |")
+        lines.append(
+            f"| {cls_disp[sk]} | `{sk}` | {SLEEVE_CN_NAMES[sk]} | `{engine_disp[sk]}` | "
+            f"`{panel.champion_ids.get(sk, 'N/A')}` | {margin_disp[sk]} |"
+        )
 
     lines.extend([
         "",
@@ -171,7 +232,7 @@ def generate_master_rsi_report(
         n_trials=max(1, len(rsi.history)),
     )
     lines.append(
-        f"| **统一大 FICC 冠军 (`{champ.spec.allocator_id if champ else 'N/A'}`)** | "
+        f"| **统一大 FICC 6子仓冠军 (`{champ.spec.allocator_id if champ else 'N/A'}`)** | "
         f"**{_fmt_pct(wf_m.total_return)}** | **{_fmt_pct(wf_m.cagr)}** | "
         f"**{_fmt_pct(wf_m.annual_vol, signed=False)}** | **{wf_m.sharpe:.2f}** | **{_fmt_pct(wf_m.max_drawdown)}** |"
     )
@@ -236,7 +297,7 @@ def generate_shadow_portfolio_report(
     risk_cfg: MasterRiskConfig,
     out_path: Path,
 ) -> Path:
-    """Write full institutional CNY 100M Shadow Reference Portfolio report (100% OOS >= 2025-01-01)."""
+    """Write full institutional CNY 100M Shadow Reference Portfolio report with categorized holdings & daily changes."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     dr_sim = panel.macro["DR007"].loc[shadow.start_date:shadow.end_date]
     kpi = _compute_shadow_kpis(shadow, dr_sim, trading_days=risk_cfg.trading_days_per_year)
@@ -244,18 +305,18 @@ def generate_shadow_portfolio_report(
     tot_pnl = shadow.final_equity_cny - shadow.initial_capital_cny
 
     lines: list[str] = [
-        "# 大 FICC 统一模拟参照组合报告 (Shadow Reference Portfolio)",
+        "# 大 FICC 统一模拟参照组合报告 (中债 + 美债 + 黄金 + 白银 + 外汇)",
         "",
         f"> 模拟区间 (100% 样本外冷库实盘演练): **`{shadow.start_date}` 至 `{shadow.end_date}`** ({kpi['n_days']} 个交易日)  ",
         f"> 基准货币与初始本金: **¥{shadow.initial_capital_cny/1e8:.2f} 亿元人民币** (折合 USD 等值参照)  ",
         f"> 驱动元配置冠军: `{champ.spec.allocator_id}` (`{champ.family}`，目标年化波动率 `{risk_cfg.target_annual_vol:.1%}`)  ",
-        f"> 严格执行机制: **T-1 收盘生成 5 子仓 + 31 标的信号 -> T 日模拟 OMS 开关仓与复式记账，零前视泄漏**",
+        f"> 严格执行机制: **T-1 收盘生成 6 子仓 + 35 标的信号 -> T 日模拟 OMS 开关仓与复式记账，零前视泄漏**",
         "",
         "## 1. 核心净值与风险调整绩效 (100% Out-of-Sample)",
         "",
         "| 核心指标 | 模拟参照组合实绩 | 说明 |",
         "|---|---:|---|",
-        f"| 期末总权益 (CNY) | **¥{shadow.final_equity_cny/1e8:.4f} 亿** ({_fmt_wan(tot_pnl)} 净盈亏) | 折合 USD `${final_usd/1e6:,.2f}M` (按 USDCNY `{shadow.final_usdcny:.4f}`) |",
+        f"| 期末总权益 (CNY) | **¥{shadow.final_equity_cny/1e8:.4f} 亿** ({_fmt_wan(tot_pnl)} 净盈亏) | 折合 `USD {final_usd/1e6:,.2f}M` (按 USDCNY `{shadow.final_usdcny:.4f}`) |",
         f"| 期末单位净值 (NAV) | **{shadow.final_nav:.4f}** | 成立日 `{shadow.start_date}` 锚定 `1.0000` |",
         f"| 区间累计收益率 | **{_fmt_pct(kpi['cum_return'])}** | 今日 `{_fmt_pct(kpi['ret_1d'])}` / 近 5 日 `{_fmt_pct(kpi['ret_5d'])}` / MTD `{_fmt_pct(kpi['ret_mtd'])}` / YTD `{_fmt_pct(kpi['ret_ytd'])}` |",
         f"| 年化收益率 (CAGR) | **{_fmt_pct(kpi['cagr'])}** | 扣除全部滑点、回购融资成本并计入 DR007 闲置保证金利息 |",
@@ -272,9 +333,9 @@ def generate_shadow_portfolio_report(
         f"| `+` 累计已实现交易盈亏 | `{_fmt_wan(shadow.cum_realized_pnl_cny)}` | `{_fmt_pct(shadow.cum_realized_pnl_cny / shadow.initial_capital_cny)}` | 平仓、反手与减仓兑现的价差与持仓票息 |",
         f"| `+` 当前在途持仓浮动盈亏 | `{_fmt_wan(shadow.open_unrealized_pnl_cny)}` | `{_fmt_pct(shadow.open_unrealized_pnl_cny / shadow.initial_capital_cny)}` | 按 `{shadow.end_date}` 最新市值/收益率盯市 |",
         f"| ` ` *(附注: 期间累计票息/展期 Carry)* | *`{_fmt_wan(shadow.cum_carry_accrued_cny)}`* | *`{_fmt_pct(shadow.cum_carry_accrued_cny / shadow.initial_capital_cny)}`* | *已包含在上述已实现与浮动盈亏中（不重复加计）* |",
-        f"| `+` 闲置保证金 DR007 利息收入 | `{_fmt_wan(shadow.cum_collateral_interest_cny)}` | `{_fmt_pct(shadow.cum_collateral_interest_cny / shadow.initial_capital_cny)}` | 期货/外汇低保证金释放现金按 `DR007 - 20bp` 计息 |",
+        f"| `+` 闲置保证金 DR007 利息收入 | `{_fmt_wan(shadow.cum_collateral_interest_cny)}` | `{_fmt_pct(shadow.cum_collateral_interest_cny / shadow.initial_capital_cny)}` | 美债/贵金属/外汇低保证金释放现金按 `DR007 - 20bp` 计息 |",
         f"| `-` 债券超配回购融资成本 (R007) | `-{shadow.cum_repo_funding_cny/1e4:,.2f}万` | `-{shadow.cum_repo_funding_cny/shadow.initial_capital_cny:.2%}` | 中债现券杠杆超出子仓配置本金部分按 R007 计息 |",
-        f"| `-` 累计交易滑点与冲击成本 | `-{shadow.cum_slippage_cny/1e4:,.2f}万` | `-{shadow.cum_slippage_cny/shadow.initial_capital_cny:.2%}` | 按 31 个品种逐笔真实单边买卖点差/久期冲击扣减 |",
+        f"| `-` 累计交易滑点与冲击成本 | `-{shadow.cum_slippage_cny/1e4:,.2f}万` | `-{shadow.cum_slippage_cny/shadow.initial_capital_cny:.2%}` | 按 35 个品种逐笔真实单边买卖点差/久期冲击扣减 |",
         f"| **期末净资产总权益** | **`{shadow.final_equity_cny/1e4:,.2f}万`** | **`{shadow.final_nav:.2%}`** | **复式账本核对残差: `¥{shadow.accounting_residual_cny:.4f}` (精确闭合)** |",
         "",
         "## 3. 模拟 OMS 开关仓执行质量统计",
@@ -288,7 +349,7 @@ def generate_shadow_portfolio_report(
         f"- **已平仓/大幅减仓兑现事件**: `{int(cs['n_closed_events'])}` 次 | **胜率**: **`{cs['win_rate']:.1%}`** | **盈亏比 (Profit Factor)**: **`{cs['profit_factor']:.2f}`**",
         f"- **平均持仓周期**: `{cs['avg_holding_days']:.1f}` 个交易日 | **平均盈利**: `+{cs['avg_win_wan_cny']:,.2f}万` | **平均亏损**: `{cs['avg_loss_wan_cny']:,.2f}万`",
         "",
-        f"## 4. 五大子仓业绩归因、风险贡献与样本外相关性 (`{shadow.start_date} ~ {shadow.end_date}`)",
+        f"## 4. 六大子仓业绩归因、风险贡献与样本外相关性 (`{shadow.start_date} ~ {shadow.end_date}`)",
         "",
         "| 子仓 | 当前目标权重 | 边际风险贡献 (MRC%) | 模拟累计盈亏 (万元) | 同期单子仓 CAGR | 同期单子仓夏普 | 同期单子仓最大回撤 |",
         "|---|---:|---:|---:|---:|---:|---:|",
@@ -305,7 +366,7 @@ def generate_shadow_portfolio_report(
 
     lines.extend([
         "",
-        "### 5×5 跨子仓日收益实现相关系数矩阵 (样本外)",
+        "### 6×6 跨子仓日收益实现相关系数矩阵 (样本外)",
         "",
         "| 子仓 | " + " | ".join(f"`{sk}`" for sk in ALL_SLEEVES) + " |",
         "|---|" + "---:|" * len(ALL_SLEEVES),
@@ -323,61 +384,96 @@ def generate_shadow_portfolio_report(
         f"| 95% 日度历史 VaR | **{_fmt_pct(risk_snap.var95_daily_pct, signed=False)}** (`{risk_snap.var95_daily_wan_cny:,.2f}万 CNY`) | 正常市况下 95% 置信度单日最大亏损阈值 |",
         f"| 95% 日度尾部 CVaR (ES) | **{_fmt_pct(risk_snap.cvar95_daily_pct, signed=False)}** (`{risk_snap.cvar95_daily_wan_cny:,.2f}万 CNY`) | 击穿 95% VaR 后的条件平均单日亏损 |",
         f"| 99% 日度极端 VaR | **{_fmt_pct(risk_snap.var99_daily_pct, signed=False)}** (`{risk_snap.var99_daily_wan_cny:,.2f}万 CNY`) | 约每百个交易日一遇的极端波动日损失 |",
-        f"| 中债组合总 DV01 | **`{risk_snap.bond_dv01_wan_per_bp:+,.2f}万 / bp`** | 中债收益率曲线平行下行 1bp 的组合估值变动 |",
-        f"| 组合口径中债等效久期 | **`{risk_snap.bond_portfolio_duration:.2f} 年`** | 按总权益折算后的全组合利率久期敞口 |",
+        f"| 中债组合 DV01 / 等效久期 | **`{risk_snap.bond_dv01_wan_per_bp:+,.2f}万 / bp`** (`{risk_snap.bond_portfolio_duration:.2f} 年`) | 中债曲线平行下行 1bp 的估值变动 |",
+        f"| **美债组合 DV01 / 等效久期** | **`{risk_snap.ust_dv01_wan_per_bp:+,.2f}万 / bp`** (`{risk_snap.ust_portfolio_duration:.2f} 年`) | **美国国债曲线平行下行 1bp 的估值变动** |",
+        f"| 中美债券合并总 DV01 / 总久期 | **`{risk_snap.total_bond_dv01_wan_per_bp:+,.2f}万 / bp`** (`{risk_snap.total_bond_portfolio_duration:.2f} 年`) | 债券大类整体利率风险敞口 |",
         f"| 黄金净 Delta (内外盘合计) | **`{risk_snap.gold_net_delta_wan_per_1pct:+,.2f}万 / 1%`** | 黄金价格每上涨 1% 带来的组合净盈亏 |",
         f"| 白银净 Delta (内外盘合计) | **`{risk_snap.silver_net_delta_wan_per_1pct:+,.2f}万 / 1%`** | 白银价格每上涨 1% 带来的组合净盈亏 |",
-        f"| 人民币汇率 USDCNY 净 Delta | **`{risk_snap.fx_net_usdcny_delta_wan_per_1pct:+,.2f}万 / 1%`** | 美元兑人民币每上涨 1%（人民币贬值）的外汇头寸净盈亏 |",
+        f"| 人民币汇率 USDCNY 净 Delta | **`{risk_snap.fx_net_usdcny_delta_wan_per_1pct:+,.2f}万 / 1%`** | 美元兑人民币每上涨 1% 的外汇头寸净盈亏 |",
         f"| G10 交叉外汇总敞口 | **`{risk_snap.fx_g10_gross_wan:,.2f}万 CNY`** | EUR/JPY/GBP/AUD/CAD/CHF 活跃名义敞口绝对值之和 |",
         f"| 保证金占用率 / 总杠杆 | **`{risk_snap.margin_utilization_pct:.1f}%`** / **`{risk_snap.gross_leverage:.2f}x`** | 剩余闲置现金持续享受银行间 DR007 利息保护 |",
         "",
-        "## 6. 跨 FICC 联合极端压力测试 (债 + 金银 + 外汇同步冲击)",
+        "## 6. 跨 FICC 联合极端压力测试 (中债 + 美债 + 金银 + 外汇同步冲击)",
         "",
-        "| 极端联合压力情景 | 冲击设定 | 中债盈亏 | 贵金属盈亏 | 外汇盈亏 | 组合合计盈亏 | 占净值比 |",
-        "|---|---|---:|---:|---:|---:|---:|",
+        "| 极端联合压力情景 | 冲击设定 | 中债盈亏 | 美债盈亏 | 贵金属盈亏 | 外汇盈亏 | 组合合计盈亏 | 占净值比 |",
+        "|---|---|---:|---:|---:|---:|---:|---:|",
     ])
     for st in risk_snap.stress_scenarios:
         lines.append(
-            f"| {st.name} | {st.description} | `{st.bond_pnl_wan:+,.1f}万` | `{st.metal_pnl_wan:+,.1f}万` | "
-            f"`{st.fx_pnl_wan:+,.1f}万` | **`{st.pnl_wan_cny:+,.1f}万`** | **`{_fmt_pct(st.pnl_pct)}`** |"
+            f"| {st.name} | {st.description} | `{st.cn_bond_pnl_wan:+,.1f}万` | `{st.ust_pnl_wan:+,.1f}万` | "
+            f"`{st.metal_pnl_wan:+,.1f}万` | `{st.fx_pnl_wan:+,.1f}万` | **`{st.pnl_wan_cny:+,.1f}万`** | **`{_fmt_pct(st.pnl_pct)}`** |"
         )
 
     lines.extend([
         "",
-        f"## 7. 模拟组合最新在途持仓明细 (截至 `{shadow.end_date}`, 共 `{len(shadow.open_positions)}` 笔)",
+        f"## 7. 分类持仓汇总与分组在途明细 (截至 `{shadow.end_date}`, 共 `{len(shadow.open_positions)}` 笔)",
         "",
-        "| 子仓 | 品种 | 方向 | 占净值权重 | 名义本金 (万) | 实盘折算数量 | 建仓日 | 均价/均YTM | 最新价/YTM | 持仓天数 | 浮动盈亏 (万) | 风控预警 |",
-        "|---|---|---|---:|---:|---|---|---:|---:|---:|---:|---|",
+        "### 7A. 资产大类与子类持仓汇总",
+        "",
+        *_render_category_summary_table(shadow.category_summary_df),
+        "",
+        "### 7B. 按大类分组的在途持仓明细",
+        "",
+        *_render_grouped_positions_sections(shadow.positions_df),
+        "## 8. 每日变化明细 (分类每日变动 + 最新日逐标的盯市变化)",
+        "",
+        "### 8A. 最近 5 个交易日大类每日变化明细",
+        "",
+        "| 日期 | 分类 | 昨日净权重 -> 今日净权重 | 净权重变动 | 净成交额 (万) | 当日盯市盈亏 (万) | 当日滑点 (万) | 当日净盈亏 (万) | 调仓笔数 | 在途笔数 |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|",
     ])
-    if len(shadow.positions_df):
-        for _, row in shadow.positions_df.iterrows():
-            lines.append(
-                f"| `{row['sleeve']}` | `{row['code']}` {row['cn_name']} | **{row['direction']}** | "
-                f"`{float(row['weight_pct']):+.2f}%` | `{float(row['notional_wan_cny']):+,.1f}` | {row['quantity_desc']} | "
-                f"{row['entry_date']} | `{float(row['avg_entry_level']):.4f}` | `{float(row['current_level']):.4f}` | "
-                f"{int(row['holding_days'])} | `{float(row['unrealized_wan_cny']):+,.2f}` | `{row['stop_alert']}` |"
-            )
-    else:
-        lines.append("| - | 当前空仓观望 | - | 0.00% | 0.0 | - | - | - | - | 0 | 0.00 | ON_TRACK |")
+    last_5_dates = set(shadow.nav_history["date"].tail(5).tolist())
+    cat_5 = shadow.daily_category_changes_df[shadow.daily_category_changes_df["date"].isin(last_5_dates)]
+    if len(cat_5):
+        for dt_v in sorted(last_5_dates, reverse=True):
+            sub_c = cat_5[cat_5["date"] == dt_v]
+            for _, cr in sub_c.iterrows():
+                lines.append(
+                    f"| {cr['date']} | {cr['report_group']} | "
+                    f"`{float(cr['prev_net_weight_pct']):+.2f}% -> {float(cr['new_net_weight_pct']):+.2f}%` | "
+                    f"`{float(cr['delta_net_weight_pct']):+.2f}%` | `{float(cr['net_trade_wan']):+,.1f}` | "
+                    f"`{float(cr['daily_mtm_pnl_wan']):+,.2f}` | `-{float(cr['daily_slippage_wan']):.2f}` | "
+                    f"`{float(cr['net_daily_pnl_wan']):+,.2f}` | {int(cr['trades_count'])} | {int(cr['active_positions'])} |"
+                )
 
     lines.extend([
         "",
-        "## 8. 最近 25 笔模拟 OMS 开关仓与调仓流水",
+        f"### 8B. 最新交易日 (`{shadow.end_date}`) 逐标的持仓变化与盯市明细",
         "",
-        "| 单号 | 日期 | 子仓 | 品种 | 动作 | 原权重 -> 目标权重 | 交易额 (万 CNY) | 成交价/YTM | 滑点 (元) | 已实现盈亏 (万) | 触发原因 |",
-        "|---:|---|---|---|---|---|---:|---:|---:|---:|---|",
+        "| 分类 | 品种 | 动作 | 昨日权重 -> 今日权重 | 净变幅 | 交易额 (万) | 昨日价/YTM -> 今日价/YTM | 当日 MTM (万) | 当日净盈亏 (万) | 原因 |",
+        "|---|---|---|---:|---:|---:|---|---:|---:|---|",
+    ])
+    today_pos = shadow.daily_position_changes_df[shadow.daily_position_changes_df["date"] == shadow.end_date]
+    if len(today_pos):
+        today_pos = today_pos.sort_values(by=["action", "daily_mtm_pnl_wan"], ascending=[True, False])
+        for _, pr in today_pos.iterrows():
+            act_s = f"**{pr['action']}**" if pr["action"] != "HOLD" else "HOLD"
+            lines.append(
+                f"| {pr['report_group']} | `{pr['code']}` {pr['cn_name']} | {act_s} | "
+                f"`{float(pr['prev_weight_pct']):+.2f}% -> {float(pr['new_weight_pct']):+.2f}%` | "
+                f"`{float(pr['delta_weight_pct']):+.2f}%` | `{float(pr['trade_notional_wan']):+,.1f}` | "
+                f"`{float(pr['prev_level']):.4f} -> {float(pr['new_level']):.4f}` | "
+                f"`{float(pr['daily_mtm_pnl_wan']):+,.2f}` | `{float(pr['net_daily_pnl_wan']):+,.2f}` | {pr['reason']} |"
+            )
+
+    lines.extend([
+        "",
+        "## 9. 最近 25 笔模拟 OMS 开关仓与调仓流水",
+        "",
+        "| 单号 | 日期 | 分类 | 子仓 | 品种 | 动作 | 原权重 -> 目标权重 | 交易额 (万 CNY) | 成交价/YTM | 滑点 (元) | 已实现盈亏 (万) | 触发原因 |",
+        "|---:|---|---|---|---|---|---|---:|---:|---:|---:|---|",
     ])
     if len(shadow.trades_df):
         tail_t = shadow.trades_df.tail(25).iloc[::-1]
         for _, tr in tail_t.iterrows():
             lines.append(
-                f"| #{int(tr['ticket_id'])} | {tr['date']} | `{tr['sleeve']}` | `{tr['code']}` | **{tr['action']}** | "
+                f"| #{int(tr['ticket_id'])} | {tr['date']} | {tr['report_group']} | `{tr['sleeve']}` | `{tr['code']}` | **{tr['action']}** | "
                 f"`{float(tr['prev_weight']):+.1%} -> {float(tr['target_weight']):+.1%}` | "
                 f"`{float(tr['trade_notional_cny'])/1e4:+,.1f}` | `{float(tr['exec_level']):.4f}` | "
                 f"`{float(tr['slippage_cny']):,.0f}` | `{float(tr['realized_pnl_cny'])/1e4:+,.2f}` | {tr['reason']} |"
             )
     else:
-        lines.append("| - | - | - | - | 无成交记录 | - | - | - | - | - | - |")
+        lines.append("| - | - | - | - | - | 无成交记录 | - | - | - | - | - | - |")
 
     lines.append("")
     out_path.write_text("\n".join(lines), encoding="utf-8")
@@ -394,7 +490,7 @@ def generate_master_daily_brief(
     daily_path: Path,
     latest_path: Path,
 ) -> tuple[Path, Path]:
-    """Write 1-page institutional CIO Daily Brief (Macro Lamp + Shadow NAV + Today's OMS Tickets)."""
+    """Write 1-page institutional CIO Daily EOD Brief (Macro + Categorized Holdings + Today's Changes)."""
     daily_path.parent.mkdir(parents=True, exist_ok=True)
     latest_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -408,78 +504,82 @@ def generate_master_daily_brief(
             return "N/A"
         return fmt.format(float(m_last[col]))
 
-    # Macro Risk Lamp assessment
     vix_val = float(m_last.get("VIX", 18.0)) if pd.notna(m_last.get("VIX", np.nan)) else 18.0
     tier_bp = float(m_last.get("CN_FUNDING_TIER_BP", 15.0)) if pd.notna(m_last.get("CN_FUNDING_TIER_BP", np.nan)) else 15.0
     if vix_val >= 25.0 or tier_bp >= 40.0:
-        lamp = "红色预警 (防御避险模式: 增配中债/黄金，压降白银/外汇杠杆)"
+        lamp = "红色预警 (防御避险模式: 增配中债/美债/黄金，压降白银/外汇杠杆)"
     elif vix_val >= 20.0 or tier_bp >= 25.0:
         lamp = "黄色警戒 (均衡防守: 严控单品种止损与回撤)"
     else:
         lamp = "绿色平稳 (全天候风险平价正常运行，积极捕捉跨资产 Carry 与趋势)"
 
-    latest_w = master_weights.reindex(panel.dates).ffill().iloc[-1]
-
-    # Today's & last 5 trading days OMS tickets
     last_5_dates = set(shadow.nav_history["date"].tail(5).tolist())
     recent_tickets = shadow.trades_df[shadow.trades_df["date"].isin(last_5_dates)] if len(shadow.trades_df) else pd.DataFrame()
     today_tickets = shadow.trades_df[shadow.trades_df["date"] == as_of] if len(shadow.trades_df) else pd.DataFrame()
+    today_cat = shadow.daily_category_changes_df[shadow.daily_category_changes_df["date"] == as_of]
     alerts = [p for p in shadow.open_positions if p.stop_alert != "ON_TRACK"]
 
     lines: list[str] = [
-        f"# 大 FICC 统一策略与模拟参照组合每日简报 ({as_of})",
+        f"# 大 FICC 统一策略与模拟参照组合日终简报 ({as_of})",
         "",
         f"> **中美宏观风险灯**: {lamp}  ",
         f"> **模拟组合净值 (¥1.00 亿参照基准)**: **`{shadow.final_nav:.4f}`** (`¥{shadow.final_equity_cny/1e8:.4f} 亿` | 成立以来 **`{_fmt_pct(kpi['cum_return'])}`** | 年化 **`{_fmt_pct(kpi['cagr'])}`** | 夏普 **`{kpi['sharpe']:.2f}`** | 最大回撤 **`{_fmt_pct(kpi['max_dd'])}`**)  ",
-        f"> **区间动态盈亏**: 今日 `{_fmt_pct(kpi['ret_1d'])}` (`{_fmt_wan(kpi['pnl_1d_cny'])}`) | 近 5 日 `{_fmt_pct(kpi['ret_5d'])}` | MTD `{_fmt_pct(kpi['ret_mtd'])}` | YTD `{_fmt_pct(kpi['ret_ytd'])}` | 当前回撤 `{_fmt_pct(kpi['cur_dd'])}`",
+        f"> **区间动态盈亏**: 今日 **`{_fmt_pct(kpi['ret_1d'])}`** (`{_fmt_wan(kpi['pnl_1d_cny'])}`) | 近 5 日 `{_fmt_pct(kpi['ret_5d'])}` | MTD `{_fmt_pct(kpi['ret_mtd'])}` | YTD `{_fmt_pct(kpi['ret_ytd'])}` | 当前回撤 `{_fmt_pct(kpi['cur_dd'])}`",
         "",
         "## 1. 中美大 FICC 统一宏观仪表盘",
         "",
         "| 维度 | 核心指标 | 最新读数 | 维度 | 核心指标 | 最新读数 |",
         "|---|---|---:|---|---|---:|",
-        f"| 中国利率 | 10Y 国债 CGB_10Y | `{_mget('CGB_10Y')}%` | 全球利率 | 10Y 美债实际利率 TIPS | `{_mget('US_REAL_10Y')}%` |",
-        f"| 中国超长端 | 30Y 国债 CGB_30Y | `{_mget('CGB_30Y')}%` | 全球美元/恐慌 | DXY / VIX | `{_mget('DXY')}` / `{_mget('VIX')}` |",
-        f"| 中国资金 | DR007 / R007-DR007 分层 | `{_mget('DR007')}%` / `{_mget('CN_FUNDING_TIER_BP', '{:+.1f}')}bp` | 人民币汇率 | USDCNY / 离在岸价差 | `{_mget('USDCNY', '{:.4f}')}` / `{_mget('CNH_CNY_BASIS_BPS', '{:+.1f}')}bp` |",
+        f"| 中国利率 | 10Y / 30Y 国债 | `{_mget('CGB_10Y')}%` / `{_mget('CGB_30Y')}%` | 美国国债 | 2Y / 10Y / 30Y 美债 | `{_mget('UST_2Y')}%` / `{_mget('UST_10Y')}%` / `{_mget('UST_30Y')}%` |",
+        f"| 中国资金 | DR007 / R007-DR007 分层 | `{_mget('DR007')}%` / `{_mget('CN_FUNDING_TIER_BP', '{:+.1f}')}bp` | 美债曲线与中美差 | 美债 2s10s / 中美 10Y 利差 | `{_mget('US_2S10S_BP', '{:+.0f}')}bp` / `{_mget('CN_US_10Y_SPREAD_BP', '{:+.0f}')}bp` |",
+        f"| 全球美元/恐慌 | DXY / VIX / 10Y TIPS | `{_mget('DXY')}` / `{_mget('VIX')}` / `{_mget('US_REAL_10Y')}%` | 人民币汇率 | USDCNY / 离在岸价差 | `{_mget('USDCNY', '{:.4f}')}` / `{_mget('CNH_CNY_BASIS_BPS', '{:+.1f}')}bp` |",
         f"| 黄金内外盘 | 沪金溢价 (CNY/g / bps) | `{_mget('AU_PREMIUM_CNY_G', '{:+.2f}')}` / `{_mget('AU_PREMIUM_BPS', '{:+.0f}')}bp` | 白银与比价 | 沪银13%税后溢价 / 金银比 GSR | `{_mget('AG_PREMIUM_BPS', '{:+.0f}')}bp` / `{_mget('GSR', '{:.1f}')}` |",
         "",
-        "## 2. 五大子仓配置权重、风险预算与关键敞口",
+        "## 2. 分类持仓汇总与统一风险敞口",
         "",
-        "| 子仓 | 底层冠军 | 目标权重 | 边际风险贡献 (MRC%) | 样本外累计盈亏 (万) |",
-        "|---|---|---:|---:|---:|",
+        *_render_category_summary_table(shadow.category_summary_df),
+        "",
+        f"- **全组合统一风险指标**: 95% 日 VaR = **`{risk_snap.var95_daily_wan_cny:,.1f}万`** (`{risk_snap.var95_daily_pct:.2%}`) | "
+        f"中债 DV01 = **`{risk_snap.bond_dv01_wan_per_bp:+,.2f}万/bp`** (`{risk_snap.bond_portfolio_duration:.2f}y`) | "
+        f"**美债 DV01 = `{risk_snap.ust_dv01_wan_per_bp:+,.2f}万/bp`** (`{risk_snap.ust_portfolio_duration:.2f}y`) | "
+        f"黄金 Delta = **`{risk_snap.gold_net_delta_wan_per_1pct:+,.1f}万/1%`** | "
+        f"白银 Delta = **`{risk_snap.silver_net_delta_wan_per_1pct:+,.1f}万/1%`** | "
+        f"USDCNY Delta = **`{risk_snap.fx_net_usdcny_delta_wan_per_1pct:+,.1f}万/1%`** | "
+        f"保证金占用 = **`{risk_snap.margin_utilization_pct:.1f}%`**",
+        "",
+        f"## 3. 当日 ({as_of}) 分类变化与近期开关仓明细",
+        "",
+        "### 3A. 当日各大类持仓与盈亏变化",
+        "",
+        "| 资产分类 | 昨日净权重 -> 今日净权重 | 权重变动 | 净成交额 (万) | 当日 MTM 盈亏 (万) | 当日滑点 (万) | 当日净盈亏 (万) | 调仓笔数 |",
+        "|---|---|---:|---:|---:|---:|---:|---:|",
     ]
-    for sk in ALL_SLEEVES:
-        pnl_col = f"pnl_{sk}"
-        s_pnl = float(shadow.nav_history[pnl_col].sum()) if pnl_col in shadow.nav_history.columns else 0.0
+    for _, cr in today_cat.iterrows():
         lines.append(
-            f"| {SLEEVE_CN_NAMES[sk]} | `{panel.champion_ids.get(sk, 'N/A')}` | **`{float(latest_w[sk]):.1%}`** | "
-            f"`{risk_snap.sleeve_risk_contrib_pct.get(sk, 0.0):.1f}%` | `{_fmt_wan(s_pnl)}` |"
+            f"| {cr['report_group']} | `{float(cr['prev_net_weight_pct']):+.2f}% -> {float(cr['new_net_weight_pct']):+.2f}%` | "
+            f"`{float(cr['delta_net_weight_pct']):+.2f}%` | `{float(cr['net_trade_wan']):+,.1f}` | "
+            f"`{float(cr['daily_mtm_pnl_wan']):+,.2f}` | `-{float(cr['daily_slippage_wan']):.2f}` | "
+            f"`{float(cr['net_daily_pnl_wan']):+,.2f}` | {int(cr['trades_count'])} |"
         )
 
     lines.extend([
         "",
-        f"- **全组合统一风险敞口**: 95% 日 VaR = **`{risk_snap.var95_daily_wan_cny:,.1f}万`** (`{risk_snap.var95_daily_pct:.2%}`) | "
-        f"中债总 DV01 = **`{risk_snap.bond_dv01_wan_per_bp:+,.2f}万/bp`** (等效久期 `{risk_snap.bond_portfolio_duration:.2f}y`) | "
-        f"黄金净 Delta = **`{risk_snap.gold_net_delta_wan_per_1pct:+,.1f}万/1%`** | "
-        f"白银净 Delta = **`{risk_snap.silver_net_delta_wan_per_1pct:+,.1f}万/1%`** | "
-        f"USDCNY 净 Delta = **`{risk_snap.fx_net_usdcny_delta_wan_per_1pct:+,.1f}万/1%`** | "
-        f"保证金占用率 = **`{risk_snap.margin_utilization_pct:.1f}%`**",
-        "",
-        f"## 3. 模拟组合最新开关仓指令 (当日 `{len(today_tickets)}` 笔 / 近 5 日 `{len(recent_tickets)}` 笔)",
+        f"### 3B. 模拟 OMS 开关仓/调仓指令 (当日 `{len(today_tickets)}` 笔 / 近 5 日 `{len(recent_tickets)}` 笔)",
         "",
     ])
     if len(recent_tickets):
         lines.extend([
-            "| 单号 | 日期 | 子仓 | 品种 | 指令动作 | 权重变化 | 交易额 (万) | 成交价/YTM | 原因 |",
+            "| 单号 | 日期 | 分类 | 品种 | 指令动作 | 权重变化 | 交易额 (万) | 成交价/YTM | 原因 |",
             "|---:|---|---|---|---|---|---:|---:|---|",
         ])
-        for _, tr in recent_tickets.tail(15).iloc[::-1].iterrows():
+        for _, tr in recent_tickets.tail(18).iloc[::-1].iterrows():
             lines.append(
-                f"| #{int(tr['ticket_id'])} | {tr['date']} | `{tr['sleeve']}` | `{tr['code']}` | **{tr['action']}** | "
+                f"| #{int(tr['ticket_id'])} | {tr['date']} | {tr['report_group']} | `{tr['code']}` | **{tr['action']}** | "
                 f"`{float(tr['prev_weight']):+.1%} -> {float(tr['target_weight']):+.1%}` | "
                 f"`{float(tr['trade_notional_cny'])/1e4:+,.1f}` | `{float(tr['exec_level']):.4f}` | {tr['reason']} |"
             )
     else:
-        lines.append("- 近 5 个交易日跨仓与底层仓位均处于稳态缓冲带内，**今日无新增调仓指令（维持现有在途持仓）**。")
+        lines.append("- 近 5 个交易日均处于稳态缓冲带内，无新增调仓指令。")
 
     lines.extend([
         "",
@@ -489,7 +589,7 @@ def generate_master_daily_brief(
     if alerts:
         for p in alerts:
             lines.append(
-                f"- **[{p.stop_alert}]** `{p.sleeve}:{p.code}` ({p.cn_name}, {p.direction}) | "
+                f"- **[{p.stop_alert}]** `{p.report_group}` | `{p.sleeve}:{p.code}` ({p.cn_name}, {p.direction}) | "
                 f"均价 `{p.avg_entry_level:.4f}` -> 现价 `{p.current_level:.4f}` | 浮盈 `{_fmt_wan(p.unrealized_pnl_cny)}` (持有 {p.holding_days} 日)"
             )
     else:
@@ -497,10 +597,10 @@ def generate_master_daily_brief(
 
     lines.extend([
         "",
-        "- **如何将您的真实交易组合与本模拟参照系逐日比对**:",
-        "  1. 将实盘每日净值填入 `templates/real_portfolio_nav_template.csv`（两列 `date,real_nav`）。",
-        "  2. 运行命令: `.venv/bin/python src/cli.py compare-real --real-nav-csv templates/real_portfolio_nav_template.csv`",
-        "  3. 自动生成实盘 vs 模拟组合的 **超额 Alpha、年化跟踪误差 (TE)、信息比率 (IR) 与最大相对回撤** 对标诊断报告。",
+        "- **账本明细与实盘对标**:",
+        "  - 分类持仓汇总: `outputs/portfolio/categorized_positions_summary.csv` | 分组明细: `outputs/portfolio/positions_snapshot.csv`",
+        "  - 每日变化明细: `outputs/portfolio/daily_category_changes.csv` (大类逐日) | `outputs/portfolio/daily_position_changes.csv` (标的逐日)",
+        "  - 实盘对标命令: `.venv/bin/python src/cli.py compare-real --real-nav-csv templates/real_portfolio_nav_template.csv`",
         "",
     ])
 
@@ -529,7 +629,7 @@ def generate_real_vs_shadow_report(
         "",
         f"> 模拟参照净值文件: `{shadow_nav_csv}`  ",
         f"> 实盘净值输入文件: `{real_nav_csv}`  ",
-        f"> 重合比对区间: **`{stats['start_date']}` 至 `{stats['end_date']}`** (共 `{stats['overlap_days']}` 个重合交易日)",
+        f"> 重合比对区间: **`{stats['start_date']}` 至 `{stats['end_date']}`** (共 `{stats['overlap_days']}` 个重合观测日)",
         "",
         "| 对标诊断指标 | 实测读数 | 投委会解读 |",
         "|---|---:|---|",
@@ -541,7 +641,7 @@ def generate_real_vs_shadow_report(
         f"| 信息比率 (Information Ratio) | **`{stats['information_ratio']:.3f}`** | 单位主动偏离风险换取的超额收益效率 |",
         f"| 最大相对回撤 (Real / Shadow) | **`{stats['max_relative_drawdown_pct']:+.3f}%`** | 实盘跑输模拟参照系的最大阶段性落差 |",
         "",
-        f"## 诊断结论",
+        "## 诊断结论",
         "",
         f"- {verdict}",
         "",

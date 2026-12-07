@@ -1,4 +1,4 @@
-"""Unified CLI for Master FICC RSI & Shadow Reference Portfolio Platform."""
+"""Unified CLI for Master FICC RSI (6 Sleeves incl. US Treasury) & Shadow Reference Portfolio Platform."""
 
 from __future__ import annotations
 
@@ -57,6 +57,7 @@ def _build_config(args: argparse.Namespace) -> MasterSystemConfig:
     rsi = MasterRSIConfig(
         generations=int(getattr(args, "generations", 5)),
         candidates_per_gen=int(getattr(args, "candidates", 3)),
+        ust_generations=int(getattr(args, "ust_generations", 3)),
         random_seed=int(getattr(args, "seed", 42)),
     )
     return MasterSystemConfig(
@@ -69,7 +70,7 @@ def _build_config(args: argparse.Namespace) -> MasterSystemConfig:
     )
 
 
-def _load_panel(cfg: MasterSystemConfig, synthetic: bool, refresh_bridge: bool):
+def _load_panel(cfg: MasterSystemConfig, synthetic: bool, refresh_bridge: bool, refresh_ust: bool, evolve_ust: bool):
     if synthetic:
         return generate_synthetic_master_panel(cfg.splits, seed=cfg.rsi.random_seed)
     return load_federated_master_panel(
@@ -78,7 +79,13 @@ def _load_panel(cfg: MasterSystemConfig, synthetic: bool, refresh_bridge: bool):
         splits=cfg.splits,
         risk=cfg.risk,
         bridge_cache_dir=PROJECT_ROOT / "data_cache" / "bridge",
+        mem_dir=cfg.output_dir / "memory",
+        anti_cheat=cfg.anti_cheat,
         refresh_bridge=refresh_bridge,
+        refresh_ust=refresh_ust,
+        evolve_ust=evolve_ust,
+        ust_generations=cfg.rsi.ust_generations,
+        seed=cfg.rsi.random_seed,
     )
 
 
@@ -150,18 +157,32 @@ def _execute_shadow_and_reports(cfg: MasterSystemConfig, panel, rsi: MasterMetaR
         daily_path=daily_dir / "MASTER_FICC_DAILY_BRIEF.md",
         latest_path=reports_dir / "MASTER_FICC_DAILY_BRIEF.md",
     )
-    # Also copy dated snapshots into outputs/daily/YYYY-MM-DD/
+
+    # Save complete daily archive bundle (categorized holdings + today's position & category changes!)
+    shadow_res.category_summary_df.to_csv(daily_dir / "categorized_positions_summary.csv", index=False)
     shadow_res.positions_df.to_csv(daily_dir / "positions_snapshot.csv", index=False)
+    today_pos = shadow_res.daily_position_changes_df[shadow_res.daily_position_changes_df["date"] == shadow_res.end_date]
+    today_cat = shadow_res.daily_category_changes_df[shadow_res.daily_category_changes_df["date"] == shadow_res.end_date]
+    last_5_dates = set(shadow_res.nav_history["date"].tail(5).tolist())
+    recent_pos_chg = shadow_res.daily_position_changes_df[
+        (shadow_res.daily_position_changes_df["date"].isin(last_5_dates))
+        & (shadow_res.daily_position_changes_df["action"] != "HOLD")
+    ]
+    today_pos.to_csv(daily_dir / "daily_position_changes_today.csv", index=False)
+    today_cat.to_csv(daily_dir / "daily_category_changes_today.csv", index=False)
+    recent_pos_chg.to_csv(daily_dir / "recent_daily_changes.csv", index=False)
     shadow_res.trades_df.tail(50).to_csv(daily_dir / "recent_trades.csv", index=False)
 
     logging.info("=" * 72)
-    logging.info("MASTER FICC SHADOW PORTFOLIO COMPLETE (%s -> %s)", shadow_res.start_date, shadow_res.end_date)
+    logging.info("MASTER FICC 6-SLEEVE SHADOW PORTFOLIO COMPLETE (%s -> %s)", shadow_res.start_date, shadow_res.end_date)
     logging.info("  Champion Allocator   : %s (%s)", champ.spec.allocator_id, champ.family)
+    logging.info("  UST L1 Champion      : %s", panel.champion_ids.get("us_treasury", "N/A"))
     logging.info("  Final Equity (CNY)   : ¥%.4f 亿 (NAV %.4f)", shadow_res.final_equity_cny / 1e8, shadow_res.final_nav)
     logging.info("  Accounting Residual  : ¥%.6f (exact double-entry check)", shadow_res.accounting_residual_cny)
     logging.info("  Total OMS Tickets    : %d | Open Positions: %d", len(shadow_res.trades_df), len(shadow_res.open_positions))
-    logging.info("  95%% Daily VaR        : %.2f%% (%.2f万 CNY) | Bond DV01: %+.2f万/bp",
-                 risk_snap.var95_daily_pct * 100.0, risk_snap.var95_daily_wan_cny, risk_snap.bond_dv01_wan_per_bp)
+    logging.info("  95%% Daily VaR        : %.2f%% (%.2f万 CNY)", risk_snap.var95_daily_pct * 100.0, risk_snap.var95_daily_wan_cny)
+    logging.info("  Bond DV01 (CN / US)  : CN %+.2f万/bp | US %+.2f万/bp | Total %+.2f万/bp",
+                 risk_snap.bond_dv01_wan_per_bp, risk_snap.ust_dv01_wan_per_bp, risk_snap.total_bond_dv01_wan_per_bp)
     logging.info("  Daily Brief          : %s", daily_brief)
     logging.info("  Shadow Report        : %s", shadow_rep)
     logging.info("  RSI Allocator Report : %s", rsi_rep)
@@ -172,7 +193,13 @@ def _execute_shadow_and_reports(cfg: MasterSystemConfig, panel, rsi: MasterMetaR
 
 def cmd_run_master(args: argparse.Namespace) -> int:
     cfg = _build_config(args)
-    panel = _load_panel(cfg, synthetic=args.synthetic, refresh_bridge=not args.no_refresh_bridge)
+    panel = _load_panel(
+        cfg,
+        synthetic=args.synthetic,
+        refresh_bridge=not args.no_refresh_bridge,
+        refresh_ust=not args.no_refresh_ust,
+        evolve_ust=bool(args.fresh),
+    )
     mem_dir = cfg.output_dir / "memory"
     rsi = MasterMetaRSI(cfg) if args.fresh else MasterMetaRSI.load(cfg, mem_dir)
     rsi.run(panel)
@@ -182,7 +209,13 @@ def cmd_run_master(args: argparse.Namespace) -> int:
 
 def cmd_daily_step(args: argparse.Namespace) -> int:
     cfg = _build_config(args)
-    panel = _load_panel(cfg, synthetic=args.synthetic, refresh_bridge=not args.no_refresh_bridge)
+    panel = _load_panel(
+        cfg,
+        synthetic=args.synthetic,
+        refresh_bridge=not args.no_refresh_bridge,
+        refresh_ust=not args.no_refresh_ust,
+        evolve_ust=False,
+    )
     mem_dir = cfg.output_dir / "memory"
     rsi = MasterMetaRSI.load(cfg, mem_dir)
     if rsi.champion() is None:
@@ -208,7 +241,7 @@ def cmd_compare_real(args: argparse.Namespace) -> int:
         real_nav_csv=real_nav_csv,
         out_path=cfg.output_dir / "reports" / "real_vs_shadow_benchmark.md",
     )
-    logging.info("Real vs Shadow Benchmark (%s -> %s, %d overlapping days):",
+    logging.info("Real vs Shadow Benchmark (%s -> %s, %d overlapping observations):",
                  stats["start_date"], stats["end_date"], stats["overlap_days"])
     logging.info("  Shadow Return : %+.3f%% | Real Return: %+.3f%% | Active Alpha: %+.1f bps",
                  stats["shadow_cum_return_pct"], stats["real_cum_return_pct"], stats["active_cum_alpha_bps"])
@@ -222,7 +255,7 @@ def cmd_compare_real(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="master-ficc-rsi",
-        description="Unified Master FICC RSI (CN Bond + Gold + Silver + FX) & Stateful Shadow Reference Portfolio",
+        description="Unified 6-Sleeve Master FICC RSI (CN Bond + US Treasury + Gold/Silver/FX) & Stateful Shadow Reference Portfolio",
     )
     parser.add_argument("-v", "--verbose", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -234,18 +267,20 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--cn-bond-root", type=str, default=str(DEFAULT_CN_BOND_ROOT))
         p.add_argument("--global-ficc-root", type=str, default=str(DEFAULT_GLOBAL_FICC_ROOT))
         p.add_argument("--output-dir", type=str, default=str(PROJECT_ROOT / "outputs"))
-        p.add_argument("--synthetic", action="store_true", help="Use deterministic synthetic 5-sleeve data.")
-        p.add_argument("--no-refresh-bridge", action="store_true", help="Reuse cached bridge CSVs without re-extracting.")
+        p.add_argument("--synthetic", action="store_true", help="Use deterministic synthetic 6-sleeve data.")
+        p.add_argument("--no-refresh-bridge", action="store_true", help="Reuse cached sibling bridge CSVs.")
+        p.add_argument("--no-refresh-ust", action="store_true", help="Reuse cached US Treasury curve CSV.")
 
-    p_run = sub.add_parser("run-master", help="Run Layer-2 Meta-Allocator RSI + replay Shadow Reference Portfolio.")
+    p_run = sub.add_parser("run-master", help="Run UST L1 RSI + Layer-2 Meta-Allocator RSI + replay Shadow Portfolio.")
     _add_common(p_run)
     p_run.add_argument("--generations", type=int, default=5)
     p_run.add_argument("--candidates", type=int, default=3)
+    p_run.add_argument("--ust-generations", type=int, default=3)
     p_run.add_argument("--seed", type=int, default=42)
-    p_run.add_argument("--fresh", action="store_true", help="Start fresh Meta-Allocator archive.")
+    p_run.add_argument("--fresh", action="store_true", help="Start fresh UST & Meta-Allocator archives.")
     p_run.set_defaults(func=cmd_run_master)
 
-    p_step = sub.add_parser("daily-step", help="Refresh bridge signals and step Shadow Portfolio to latest date.")
+    p_step = sub.add_parser("daily-step", help="Refresh US Treasury + sibling signals and step Shadow Portfolio EOD.")
     _add_common(p_step)
     p_step.set_defaults(func=cmd_daily_step)
 

@@ -1,4 +1,4 @@
-"""Layer-2 Cross-Sleeve Meta-Allocator Seed Library, L3 Memory 2.0 & MAP-Elites RSI Loop."""
+"""Layer-2 Cross-Sleeve Meta-Allocator Seed Library (6 Sleeves incl. US Treasury), L3 Memory 2.0 & MAP-Elites RSI Loop."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import json
 import logging
 import math
 import random
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -23,8 +23,8 @@ from src.engine.allocator_backtester import (
 logger = logging.getLogger(__name__)
 
 PERMANENT_MASTER_INVARIANTS: list[str] = [
-    "[铁律] 跨大类 FICC 元配置仅在 <= 2024-12-31 历史窗演进，绝不触碰 >= 2025-01-01 模拟实盘冷库窗。",
-    "[铁律] 必须维持中债、黄金、白银、外汇全天候分散风险预算，单子仓上限 <= 65%、下限 >= 5%，严禁赌单一资产。",
+    "[铁律] 跨大类 FICC（中债+美债+黄金+白银+外汇）元配置仅在 <= 2024-12-31 历史窗演进，绝不触碰 >= 2025-01-01 模拟实盘冷库窗。",
+    "[铁律] 必须维持中债、美债、黄金、白银、外汇全天候分散风险预算，单子仓上限 <= 65%、下限 >= 5%，严禁赌单一资产。",
     "[铁律] 目标组合年化波动率锚定 6%-8%（均衡全天候 FICC），通过因果滚动波动率缩放控制极端尾部回撤 < 10%。",
     "[铁律] 所有跨仓再平衡必须计入 2× 摩擦压测与真实闲置保证金 DR007 利息，严禁高频抖动配权。",
 ]
@@ -42,9 +42,9 @@ def get_seed_meta_allocators() -> list[MetaAllocatorSpec]:
     return [
         MetaAllocatorSpec(
             allocator_id="ficc_allweather_erc_parity",
-            name="全天候均衡风险平价 (相关性惩罚 ERC + 7% 目标波动)",
+            name="全天候均衡风险平价 (6子仓相关性惩罚 ERC + 7% 目标波动)",
             family="risk_parity",
-            hypothesis="按各子仓实现波动率倒数与跨子仓正相关性惩罚分配风险预算，使低波中债与高波贵金属/外汇贡献均衡风险，并缩放到 7% 全天候目标波动率。",
+            hypothesis="按中债、美债、黄金、白银、外汇 6 子仓实现波动率倒数与跨子仓正相关性惩罚分配风险预算，使低波中债、美债与高波贵金属/外汇贡献均衡风险，并缩放到 7% 目标波动率。",
             params={"vol_w": 60, "corr_w": 90, "target_vol": 0.070, "rebal_freq": 10, "buffer_l1": 0.10},
             code='''
 def allocate_sleeves(panel, params):
@@ -55,15 +55,15 @@ def allocate_sleeves(panel, params):
     buf = float(params.get("buffer_l1", 0.10))
 
     base = corr_adjusted_risk_parity(panel.sleeve_returns_cny, vol_window=vw, corr_window=cw)
-    scaled = scale_to_target_vol(base, panel.sleeve_returns_cny, target_vol=tv, vol_window=45, max_total=1.80)
+    scaled = scale_to_target_vol(base, panel.sleeve_returns_cny, target_vol=tv, vol_window=45, max_total=1.90)
     return apply_rebalance_buffer(scaled, rebal_freq=rf, buffer_l1=buf)
 ''',
         ),
         MetaAllocatorSpec(
             allocator_id="ficc_macro_regime_tilt_rp",
-            name="中美宏观体制动态风险平价 (VIX + 资金分层 + 黄金背离倾斜)",
+            name="中美宏观体制动态风险平价 (VIX 避险增配中债+美债+黄金 + 资金分层门控)",
             family="macro_regime_rp",
-            hypothesis="在相关惩罚风险平价底盘上叠加中美双宏观门控：当 VIX 飙升时降低白银/外汇权重并增配中债与黄金避险；当国内 R007-DR007 资金分层紧张时适度压降中债杠杆。",
+            hypothesis="在 6 子仓相关性惩罚风险平价底盘上叠加中美双宏观门控：当 VIX 飙升时降低白银/外汇权重并增配中债、美债与黄金避险；当国内 R007-DR007 资金分层紧张时适度压降中债杠杆。",
             params={"vol_w": 60, "target_vol": 0.072, "vix_thr": 23.0, "tier_thr": 30.0, "rebal_freq": 10, "buffer_l1": 0.10},
             code='''
 def allocate_sleeves(panel, params):
@@ -80,22 +80,23 @@ def allocate_sleeves(panel, params):
     cn_tight = (m["CN_FUNDING_TIER_BP"] > tthr).astype(float)
 
     tilted = base.copy()
-    tilted["cn_bond_pm"] = tilted["cn_bond_pm"] * (1.0 + 0.18 * vix_hi - 0.15 * cn_tight)
+    tilted["cn_bond_pm"] = tilted["cn_bond_pm"] * (1.0 + 0.16 * vix_hi - 0.15 * cn_tight)
     tilted["cn_bond_rv"] = tilted["cn_bond_rv"] * (1.0 - 0.15 * cn_tight)
+    tilted["us_treasury"] = tilted["us_treasury"] * (1.0 + 0.22 * vix_hi)
     tilted["gold"] = tilted["gold"] * (1.0 + 0.20 * vix_hi)
     tilted["silver"] = tilted["silver"] * (1.0 - 0.35 * vix_hi)
     tilted["fx"] = tilted["fx"] * (1.0 - 0.25 * vix_hi)
 
-    tilted = tilted.div(tilted.sum(axis=1).replace(0.0, np.nan), axis=0).fillna(0.20)
-    scaled = scale_to_target_vol(tilted, panel.sleeve_returns_cny, target_vol=tv, vol_window=45, max_total=1.80)
+    tilted = tilted.div(tilted.sum(axis=1).replace(0.0, np.nan), axis=0).fillna(1.0 / len(ALL_SLEEVES))
+    scaled = scale_to_target_vol(tilted, panel.sleeve_returns_cny, target_vol=tv, vol_window=45, max_total=1.90)
     return apply_rebalance_buffer(scaled, rebal_freq=rf, buffer_l1=buf)
 ''',
         ),
         MetaAllocatorSpec(
             allocator_id="ficc_adaptive_quality_rp",
-            name="子仓夏普动量质量加权 + 回撤自适应风险平价",
+            name="6子仓夏普动量质量加权 + 回撤自适应风险平价",
             family="adaptive_momentum_rp",
-            hypothesis="用各子仓过去 90 日因果夏普表现对风险平价权重做温和顺势倾斜（避免长期重仓逆风子仓），并叠加组合 60 日回撤熔断护栏。",
+            hypothesis="用 6 子仓过去 90 日因果夏普表现对风险平价权重做温和顺势倾斜（在中债/美债利率周期错位时动态增配顺风债市与商品），避免长期重仓逆风子仓。",
             params={"vol_w": 60, "qual_w": 90, "tilt_str": 0.30, "target_vol": 0.070, "rebal_freq": 10, "buffer_l1": 0.10},
             code='''
 def allocate_sleeves(panel, params):
@@ -111,19 +112,18 @@ def allocate_sleeves(panel, params):
     mu = r.rolling(qw, min_periods=max(15, qw // 3)).mean() * 250.0
     sd = (r.rolling(qw, min_periods=max(15, qw // 3)).std() * np.sqrt(250.0)).clip(lower=0.02)
     sr = (mu / sd).clip(-2.5, 2.5).fillna(0.0)
-    # Soft quality multiplier in [1 - ts, 1 + ts]
     q_mult = 1.0 + ts * np.tanh(sr * 0.7)
     w = base * q_mult
-    w = w.div(w.sum(axis=1).replace(0.0, np.nan), axis=0).fillna(0.20)
-    scaled = scale_to_target_vol(w, r, target_vol=tv, vol_window=45, max_total=1.80)
+    w = w.div(w.sum(axis=1).replace(0.0, np.nan), axis=0).fillna(1.0 / len(ALL_SLEEVES))
+    scaled = scale_to_target_vol(w, r, target_vol=tv, vol_window=45, max_total=1.90)
     return apply_rebalance_buffer(scaled, rebal_freq=rf, buffer_l1=buf)
 ''',
         ),
         MetaAllocatorSpec(
             allocator_id="ficc_fixed_balanced_anchor",
-            name="全天候低换手固定风险锚 (基准参照策略)",
+            name="全天候低换手固定风险锚 (60%中美债 + 28%金银 + 12%外汇)",
             family="fixed_anchor",
-            hypothesis="经典 45% 中债底仓 + 15% 中债RV + 20% 黄金 + 10% 白银 + 10% 外汇并按目标波动率温和缩放，作为动态进化分配器的低换手参照系。",
+            hypothesis="经典 36% 中债底仓 + 12% 中债RV + 12% 美债期货（债券大类合计 60%）+ 19% 黄金 + 9% 白银 + 12% 外汇，按目标波动率温和缩放作为低换手参照锚。",
             params={"target_vol": 0.068, "rebal_freq": 20, "buffer_l1": 0.12},
             code='''
 def allocate_sleeves(panel, params):
@@ -131,9 +131,10 @@ def allocate_sleeves(panel, params):
     rf = int(params.get("rebal_freq", 20))
     buf = float(params.get("buffer_l1", 0.12))
     base = pd.DataFrame({
-        "cn_bond_pm": 0.45, "cn_bond_rv": 0.15, "gold": 0.20, "silver": 0.10, "fx": 0.10,
+        "cn_bond_pm": 0.36, "cn_bond_rv": 0.12, "us_treasury": 0.12,
+        "gold": 0.19, "silver": 0.09, "fx": 0.12,
     }, index=panel.dates)
-    scaled = scale_to_target_vol(base, panel.sleeve_returns_cny, target_vol=tv, vol_window=60, max_total=1.80)
+    scaled = scale_to_target_vol(base, panel.sleeve_returns_cny, target_vol=tv, vol_window=60, max_total=1.90)
     return apply_rebalance_buffer(scaled, rebal_freq=rf, buffer_l1=buf)
 ''',
         ),
@@ -238,7 +239,6 @@ def allocate_sleeves(panel, params):
     pr = (w.shift(1).fillna(0.0) * panel.sleeve_returns_cny.fillna(0.0)).sum(axis=1)
     eq = (1.0 + pr).cumprod()
     dd = (eq / eq.cummax()) - 1.0
-    # Smooth causal drawdown de-risking when portfolio DD breaches threshold
     scale = pd.Series(1.0, index=panel.dates).where(dd > -thr, 0.65)
     return w.mul(scale, axis=0)
 '''
@@ -257,13 +257,12 @@ def allocate_sleeves(panel, params):
     sd = (r.rolling(80, min_periods=25).std() * np.sqrt(250.0)).clip(lower=0.02)
     mult = 1.0 + qt * np.tanh((mu / sd).clip(-2.5, 2.5).fillna(0.0) * 0.65)
     out = w * mult
-    # Preserve total risk scale
     tot_orig = w.sum(axis=1).clip(lower=1e-6)
     tot_new = out.sum(axis=1).clip(lower=1e-6)
     return apply_rebalance_buffer(out.mul(tot_orig / tot_new, axis=0), rebal_freq=int(params.get("rebal_freq", 10)), buffer_l1=float(params.get("buffer_l1", 0.10)))
 '''
                 fam = "adaptive_momentum_rp"
-            hyp = f"{parent.hypothesis}；[G{gen}] 叠加 80 日子仓因果夏普质量倾斜 ({p['q_tilt']}) 动态增配顺风子仓。"
+            hyp = f"{parent.hypothesis}；[G{gen}] 叠加 80 日 6 子仓因果夏普质量倾斜 ({p['q_tilt']}) 动态增配顺风子仓。"
         else:
             p["vix_boost"] = round(self.rng.uniform(0.15, 0.35), 3)
             if "_macro_tilt_wrapped" not in code:
@@ -276,13 +275,14 @@ def allocate_sleeves(panel, params):
     v_hi = (panel.macro["VIX"] > 23.0).astype(float)
     out = w.copy()
     out["gold"] = out["gold"] * (1.0 + vb * v_hi)
+    out["us_treasury"] = out["us_treasury"] * (1.0 + vb * v_hi)
     out["cn_bond_pm"] = out["cn_bond_pm"] * (1.0 + 0.7 * vb * v_hi)
     out["silver"] = out["silver"] * (1.0 - vb * v_hi)
     out["fx"] = out["fx"] * (1.0 - 0.8 * vb * v_hi)
     return apply_rebalance_buffer(out, rebal_freq=int(params.get("rebal_freq", 10)), buffer_l1=float(params.get("buffer_l1", 0.10)))
 '''
                 fam = "macro_regime_rp"
-            hyp = f"{parent.hypothesis}；[G{gen}] 叠加 VIX 避险体制动态倾斜（危机期自动增配黄金+中债、压降白银+外汇）。"
+            hyp = f"{parent.hypothesis}；[G{gen}] 叠加 VIX 避险体制动态倾斜（危机期自动增配美债+中债+黄金、压降白银+外汇）。"
 
         if len(p) > 8:
             p = {k: p[k] for k in list(p.keys())[-8:]}
@@ -370,7 +370,7 @@ def allocate_sleeves(panel, params):
         (mem_dir / "master_allocator_archive.json").write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
         lines = [
-            "# 大 FICC（中债 + 黄金 + 白银 + 外汇）元配置 RSI 活体手册 (L3 Memory 2.0)",
+            "# 大 FICC（中债 + 美债 + 黄金 + 白银 + 外汇）元配置 RSI 活体手册 (L3 Memory 2.0)",
             "",
             f"_最后更新 (UTC): {datetime.now(timezone.utc).isoformat(timespec='seconds')}_",
             "",
