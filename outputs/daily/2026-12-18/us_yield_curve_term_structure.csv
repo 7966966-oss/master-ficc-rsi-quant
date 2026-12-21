@@ -1,0 +1,5 @@
+tenor_bucket,code,ytm_pct,chg_5d_bp,signal_direction,ust_weight_pct,ust_delta_pct,dv01_contrib_dur,signal_status
+2Y 短端 (ZT),UST_2Y,4.81,7.0,做多,9.5,0.0,0.18,维持做多
+5Y 腹地 (ZF),UST_5Y,4.82,9.0,做多,4.1,0.0,0.18,维持做多
+10Y 基准 (ZN),UST_10Y,4.99,11.0,做多,4.4,0.0,0.3,维持做多
+30Y 超长 (ZB),UST_30Y,5.38,12.0,做多,2.4,0.0,0.3,维持做多

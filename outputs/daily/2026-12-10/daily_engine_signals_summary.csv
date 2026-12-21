@@ -1,0 +1,7 @@
+sleeve,sleeve_cn,champion_id,overall_signal,net_signal_pct,gross_signal_pct,counts_desc,changed_today,structure_and_stance
+cn_bond_pm,中债纯多头久期与信用配置 (CN Bond PM),pm_g5_0_bp_turno,做多,120.0,120.0,多7 / 空0 / 观望12,0,"目标久期 6.95y (维持久期, 变动+0.00y); 中端子弹/骑乘偏多 (短端38%/中端57%/长超长25%)"
+cn_bond_rv,中债期货与二永相对价值 (CN Bond RV),agent_rv_futures_t2_lowfriction,多空相对价值,55.8,122.6,多4 / 空1 / 观望1,0,"维持相对价值结构: 多[TS(+34%), T(+8%), TL(+1%), BANK_T2_AAA_5Y(+45%)] vs 空[TF(-33%)]"
+us_treasury,美国国债曲线与期货 (US Treasury 2Y/5Y/10Y/30Y),ust_g2_0_window_,做多,36.1,36.1,多4 / 空0 / 观望0,0,"多头久期 (等效久期 +1.69y, 变动+0.00y); 全曲线做多 (2Y/5Y +24%, 10Y/30Y +12%)"
+gold,黄金内外盘联动 (Gold: COMEX + 沪金 AU),gold_g3_1_onshore_,内外盘套利 (多沪金/空外盘),-13.7,28.0,多1 / 空1 / 观望0,0,沪金 +7% / COMEX金 -21% (因果溢价 -45bp)
+silver,白银内外盘与金银比 (Silver: COMEX + 沪银 AG),silver_g2_1_onshore_,做空,-21.3,40.4,多1 / 空2 / 观望0,0,沪银 +10% / COMEX银 -20% / 金银比对冲腿XAU -11% (GSR=83.6)
+fx,外汇 USDCNY 主核 + G10 (FX Macro),fx_g2_2_onshore_,多美元篮子,122.8,122.8,多5 / 空3 / 观望0,0,"美元净敞口 +123% (人民币腿 +5%); G10 多[USDJPY,USDCAD,USDCHF] 空[EURUSD,GBPUSD,AUDUSD]"

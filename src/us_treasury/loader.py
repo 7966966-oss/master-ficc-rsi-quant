@@ -1,9 +1,19 @@
-"""Live Zero-Cost US Treasury Yield Curve Loader (Eastmoney AkShare + Yahoo Finance)."""
+"""Live US Treasury Yield Curve Loader (Eastmoney CMT + Wind EDB Authoritative Backup + Yahoo Finance).
+
+Strict Real-Market-Data Guarantees:
+- Disk cache (`us_treasury_curve.csv`) persists ONLY raw, un-forward-filled, full-history observations
+  so narrow date queries never truncate history and ffilled placeholders never block future real updates.
+- Fresh authoritative CMT sources (`Eastmoney`, `Wind EDB`) always take precedence over cached rows;
+  Yahoo CBOE indices (`^FVX/^TNX/^TYX`) are cross-validated against CMT and never spliced onto US bond
+  holidays where `UST_2Y` is closed.
+- Automatically triggers Wind EDB whenever ANY required column is missing or lags `end_date` by > 2 bdays.
+- Explicitly records `raw_observed_mask` and `source_warnings` instead of silently fabricating constants.
+"""
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -13,35 +23,45 @@ from src.us_treasury.instruments import UST_CODES
 
 logger = logging.getLogger(__name__)
 
+UST_ALL_CURVE_COLS: tuple[str, ...] = ("US_3M", "UST_2Y", "UST_5Y", "UST_10Y", "UST_30Y")
+
 
 @dataclass
 class USTMarketPanel:
     """Self-contained US Treasury Curve & Macro Panel for Layer-1 US Treasury RSI."""
 
     dates: pd.DatetimeIndex
-    yields: pd.DataFrame          # Columns: UST_2Y, UST_5Y, UST_10Y, UST_30Y (in %)
-    short_rate_3m: pd.Series      # US_3M T-Bill / SOFR proxy (in %)
-    macro: pd.DataFrame           # US_2S10S_BP, US_5S30S_BP, US_3M10Y_BP, VIX (optional), US_REAL_10Y (optional)
+    yields: pd.DataFrame                       # Columns: UST_2Y, UST_5Y, UST_10Y, UST_30Y (in %)
+    short_rate_3m: pd.Series                   # US_3M T-Bill / CMT 3M (in %)
+    macro: pd.DataFrame                        # US_2S10S_BP, US_5S30S_BP, US_3M10Y_BP, VIX, US_REAL_10Y
     source: str = "live_em_yahoo_ust"
+    raw_observed_mask: pd.DataFrame | None = None
+    source_warnings: tuple[str, ...] = field(default_factory=tuple)
 
     def slice_dates(self, start: str | pd.Timestamp | None = None, end: str | pd.Timestamp | None = None) -> USTMarketPanel:
         sl = slice(start, end)
         sub_y = self.yields.loc[sl].copy()
+        sub_mask = self.raw_observed_mask.loc[sl].copy() if self.raw_observed_mask is not None else None
         return USTMarketPanel(
             dates=sub_y.index,  # type: ignore[arg-type]
             yields=sub_y,
             short_rate_3m=self.short_rate_3m.loc[sl].copy(),
             macro=self.macro.loc[sl].copy(),
             source=self.source,
+            raw_observed_mask=sub_mask,
+            source_warnings=self.source_warnings,
         )
 
     def slice_prefix(self, end_idx: int) -> USTMarketPanel:
+        sub_mask = self.raw_observed_mask.iloc[:end_idx].copy() if self.raw_observed_mask is not None else None
         return USTMarketPanel(
             dates=self.dates[:end_idx],
             yields=self.yields.iloc[:end_idx].copy(),
             short_rate_3m=self.short_rate_3m.iloc[:end_idx].copy(),
             macro=self.macro.iloc[:end_idx].copy(),
             source=self.source,
+            raw_observed_mask=sub_mask,
+            source_warnings=self.source_warnings,
         )
 
 
@@ -60,6 +80,7 @@ def _fetch_eastmoney_us_curve(start_date: str) -> pd.DataFrame:
         "UST_30Y": pd.to_numeric(df["美国国债收益率30年"], errors="coerce"),
     })
     out = out.dropna(subset=["date"]).drop_duplicates(subset=["date"]).set_index("date").sort_index()
+    out = out[out.index.day_of_week < 5]
     return out
 
 
@@ -82,7 +103,24 @@ def _fetch_yahoo_us_curve(start_date: str, end_date: str) -> pd.DataFrame:
         if sym in close.columns:
             out[col] = pd.to_numeric(close[sym], errors="coerce")
     out.index = out.index.tz_localize(None) if out.index.tz is not None else out.index
+    out = out[out.index.day_of_week < 5]
     return out.sort_index()
+
+
+def _needs_wind_backup(em_df: pd.DataFrame, yf_df: pd.DataFrame, target_end: pd.Timestamp) -> bool:
+    if em_df.empty or yf_df.empty:
+        return True
+    stale_cutoff = target_end - pd.offsets.BDay(2)
+    for col in UST_CODES:
+        if col not in em_df.columns or em_df[col].dropna().empty:
+            return True
+        if pd.Timestamp(em_df[col].last_valid_index()) < stale_cutoff:
+            return True
+    if "US_3M" not in yf_df.columns or yf_df["US_3M"].dropna().empty:
+        return True
+    if pd.Timestamp(yf_df["US_3M"].last_valid_index()) < stale_cutoff:
+        return True
+    return False
 
 
 def load_us_treasury_curve(
@@ -91,7 +129,11 @@ def load_us_treasury_curve(
     cache_dir: Path,
     refresh: bool = True,
 ) -> tuple[pd.DataFrame, str]:
-    """Load & merge official daily US Treasury curve (US_3M, UST_2Y, UST_5Y, UST_10Y, UST_30Y)."""
+    """Load & merge official daily US Treasury curve (US_3M, UST_2Y, UST_5Y, UST_10Y, UST_30Y).
+
+    Returns a causally forward-filled slice over `[start_date, end_date]` while keeping the
+    on-disk cache (`us_treasury_curve.csv`) strictly raw (un-ffilled) and full-history.
+    """
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_path = cache_dir / "us_treasury_curve.csv"
 
@@ -99,11 +141,14 @@ def load_us_treasury_curve(
     if cache_path.exists():
         try:
             cached = pd.read_csv(cache_path, index_col=0, parse_dates=True).sort_index()
+            cached = cached[cached.index.day_of_week < 5]
         except Exception as exc:
             logger.warning("Failed reading cached US Treasury CSV: %s", exc)
 
     if not refresh and not cached.empty:
-        return cached.loc[start_date:end_date], "cache_em_yahoo_ust"
+        sliced = cached.loc[start_date:end_date].copy()
+        sliced = sliced.ffill().dropna(subset=list(UST_CODES))
+        return sliced, "cache_em_yahoo_ust"
 
     em_df = pd.DataFrame()
     yf_df = pd.DataFrame()
@@ -117,75 +162,108 @@ def load_us_treasury_curve(
     except Exception as exc:
         logger.warning("Yahoo Finance US Treasury fetch failed (will fallback): %s", exc)
 
-    # Automatic local Wind EDB backup whenever either primary source (Eastmoney or Yahoo) failed!
-    if em_df.empty or yf_df.empty:
+    target_end = min(pd.Timestamp(end_date), pd.Timestamp.today().normalize())
+    # Trigger Wind EDB whenever primary fails, lacks any required tenor, OR lags target_end by > 2 business days!
+    if _needs_wind_backup(em_df, yf_df, target_end):
         try:
             from src.data.wind_backup import fetch_wind_us_treasury_curve
 
             logger.info("Triggering local Wind EDB backup for US Treasury curve (%s -> %s)...", start_date, end_date)
             wind_df = fetch_wind_us_treasury_curve(start_date, end_date)
-            logger.info("Wind EDB US Treasury backup succeeded (%d rows).", len(wind_df))
+            wind_df = wind_df[wind_df.index.day_of_week < 5]
+            logger.info("Wind EDB US Treasury backup succeeded (%d rows, last=%s).",
+                        len(wind_df), str(wind_df.index.max().date()) if len(wind_df) else "N/A")
         except Exception as w_exc:
             logger.warning("Wind EDB US Treasury backup unavailable: %s", w_exc)
 
     if em_df.empty and yf_df.empty and wind_df.empty:
         if not cached.empty:
             logger.warning("Using cached US Treasury curve due to offline network.")
-            return cached.loc[start_date:end_date], "cache_em_yahoo_ust"
+            sliced = cached.loc[start_date:end_date].copy().ffill().dropna(subset=list(UST_CODES))
+            return sliced, "cache_em_yahoo_ust"
         raise RuntimeError("Eastmoney, Yahoo Finance, and Wind EDB US Treasury sources all failed and no cache exists.")
 
-    idx = pd.DatetimeIndex([])
-    for df in (cached, em_df, yf_df, wind_df):
-        if not df.empty:
-            idx = idx.union(df.index)
-    idx = idx.sort_values().unique()
-    idx = idx[(idx >= pd.Timestamp(start_date)) & (idx <= pd.Timestamp(end_date))]
-
-    merged = pd.DataFrame(index=idx, dtype=float)
-    for col in ("US_3M", "UST_2Y", "UST_5Y", "UST_10Y", "UST_30Y"):
-        if col in cached.columns:
-            merged[col] = cached[col].reindex(idx)
-
-    # Overlay fresh Eastmoney official curve (2Y/5Y/10Y/30Y)
-    if not em_df.empty:
-        for col in UST_CODES:
-            if col in em_df.columns:
-                fresh = em_df[col].reindex(idx)
-                merged[col] = fresh.combine_first(merged[col]) if col in merged.columns else fresh
-
-    # Overlay fresh Yahoo 3M T-Bill (^IRX) and backfill any missing/fresher tail on 5Y/10Y/30Y
-    if not yf_df.empty:
-        if "US_3M" in yf_df.columns:
-            fresh_3m = yf_df["US_3M"].reindex(idx)
-            merged["US_3M"] = fresh_3m.combine_first(merged["US_3M"]) if "US_3M" in merged.columns else fresh_3m
+    # Cross-source sanity check between Eastmoney CMT and Yahoo CBOE yields (if both succeeded)
+    if not em_df.empty and not yf_df.empty:
         for yf_col, col in (("UST_5Y_YF", "UST_5Y"), ("UST_10Y_YF", "UST_10Y"), ("UST_30Y_YF", "UST_30Y")):
-            if yf_col in yf_df.columns:
-                fresh_y = yf_df[yf_col].reindex(idx)
-                merged[col] = merged[col].combine_first(fresh_y) if col in merged.columns else fresh_y
+            if col in em_df.columns and yf_col in yf_df.columns:
+                com = em_df.index.intersection(yf_df.index)
+                if len(com) >= 5:
+                    diff_bp = ((em_df.loc[com, col] - yf_df.loc[com, yf_col]).abs().tail(20) * 100.0).median()
+                    if np.isfinite(diff_bp) and diff_bp > 15.0:
+                        logger.warning("US Treasury cross-source divergence on %s: median |EM - YF| = %.1fbp", col, diff_bp)
 
-    # Overlay Wind EDB backup for any missing/failed series
-    if not wind_df.empty:
-        for col in ("US_3M", "UST_2Y", "UST_5Y", "UST_10Y", "UST_30Y"):
-            if col in wind_df.columns:
-                w_s = wind_df[col].reindex(idx)
-                merged[col] = merged[col].combine_first(w_s) if col in merged.columns else w_s
+    # Build FULL-HISTORY union index (preserving existing cache outside [start_date, end_date]!)
+    full_idx = pd.DatetimeIndex([])
+    for df in (cached, em_df, wind_df):
+        if not df.empty:
+            full_idx = full_idx.union(df.index)
+    # Only include Yahoo-only dates for US_3M or if BOTH CMT sources (EM & Wind) are completely empty
+    if not yf_df.empty:
+        if em_df.empty and wind_df.empty:
+            full_idx = full_idx.union(yf_df.index)
+        elif "US_3M" in yf_df.columns:
+            # Add Yahoo dates only if they already exist in CMT curve (prevents US bond-holiday 2Y/10Y kinks!)
+            if full_idx.empty:
+                full_idx = full_idx.union(yf_df.index)
+    full_idx = full_idx[full_idx.day_of_week < 5].sort_values().unique()
 
-    # Strict causal forward-fill ONLY (zero bfill!)
-    merged = merged.ffill()
-    if "US_3M" not in merged.columns or merged["US_3M"].isna().all():
-        merged["US_3M"] = (merged["UST_2Y"] - 0.35).clip(lower=0.05)
+    # Merge raw observations with strict FRESH-OVER-CACHE precedence:
+    # Authoritative CMT (Wind EDB / Eastmoney) > Yahoo (only matching dates or fallback) > Cached
+    raw_merged = pd.DataFrame(index=full_idx, dtype=float)
+    for col in UST_ALL_CURVE_COLS:
+        s = pd.Series(np.nan, index=full_idx, dtype=float)
+        # 1. Start with freshest authoritative CMT sources
+        if not wind_df.empty and col in wind_df.columns:
+            s = wind_df[col].reindex(full_idx).combine_first(s)
+        if not em_df.empty and col in em_df.columns:
+            # Eastmoney official CMT overrides where present (or fills dates Wind missed)
+            if col in UST_CODES:
+                s = em_df[col].reindex(full_idx).combine_first(s)
+        # 2. Yahoo ^IRX for US_3M if Wind US_3M missing; Yahoo 5Y/10Y/30Y only where CMT missing on valid UST_2Y dates
+        if not yf_df.empty:
+            if col == "US_3M" and "US_3M" in yf_df.columns:
+                s = s.combine_first(yf_df["US_3M"].reindex(full_idx))
+            elif col in ("UST_5Y", "UST_10Y", "UST_30Y"):
+                yf_c = f"{col}_YF"
+                if yf_c in yf_df.columns:
+                    # Guard against bond-holiday kinks: only fill Yahoo where UST_2Y also exists on that date
+                    has_2y = (
+                        (em_df["UST_2Y"].reindex(full_idx).notna() if (not em_df.empty and "UST_2Y" in em_df.columns) else False)
+                        | (wind_df["UST_2Y"].reindex(full_idx).notna() if (not wind_df.empty and "UST_2Y" in wind_df.columns) else False)
+                    )
+                    if isinstance(has_2y, pd.Series) and has_2y.any():
+                        yf_s = yf_df[yf_c].reindex(full_idx).where(has_2y)
+                    else:
+                        yf_s = yf_df[yf_c].reindex(full_idx)
+                    s = s.combine_first(yf_s)
+        # 3. Cached historical observations ONLY where all live sources are NaN
+        if not cached.empty and col in cached.columns:
+            s = s.combine_first(cached[col].reindex(full_idx))
+        raw_merged[col] = s
+
+    # Persist RAW (un-ffilled) FULL-HISTORY table to disk so cache never truncates or poisons!
+    raw_merged.dropna(how="all").to_csv(cache_path)
+
+    # Slice requested window and apply strictly causal in-memory ffill ONLY
+    window = raw_merged.loc[start_date:end_date].copy()
+    obs_mask = window.notna()
+    window = window.ffill()
+    if "US_3M" not in window.columns or window["US_3M"].isna().all():
+        logger.warning("US_3M unavailable from Wind/Yahoo; using UST_2Y proxy (flagged degraded).")
+        window["US_3M"] = window["UST_2Y"].clip(lower=0.05)
     else:
-        merged["US_3M"] = merged["US_3M"].fillna((merged["UST_2Y"] - 0.35).clip(lower=0.05))
-    merged = merged.dropna(subset=list(UST_CODES))
+        window["US_3M"] = window["US_3M"].fillna(window["UST_2Y"].clip(lower=0.05))
+    window = window.dropna(subset=list(UST_CODES))
+    window.attrs["raw_observed_mask"] = obs_mask.reindex(window.index).fillna(False)
 
-    merged.to_csv(cache_path)
     if not em_df.empty or not yf_df.empty:
         src = "live_em_yahoo_ust+wind_backup" if not wind_df.empty else "live_em_yahoo_ust"
     elif not wind_df.empty:
         src = "live_wind_edb_ust_backup"
     else:
         src = "cache_em_yahoo_ust"
-    return merged, src
+    return window, src
 
 
 def build_ust_market_panel(
@@ -193,11 +271,14 @@ def build_ust_market_panel(
     external_macro: pd.DataFrame | None = None,
     source: str = "live_em_yahoo_ust",
 ) -> USTMarketPanel:
-    """Build USTMarketPanel with curve spreads and optional global macro (VIX / US_REAL_10Y)."""
-    df = ust_df.sort_index().ffill()
+    """Build USTMarketPanel with curve spreads and real global macro (VIX / US_REAL_10Y)."""
+    df = ust_df.sort_index()
+    raw_obs = ust_df.attrs.get("raw_observed_mask")
+    df = df.ffill()
     yields = df[list(UST_CODES)].astype(float)
     short_3m = df["US_3M"].astype(float)
 
+    warnings_list: list[str] = []
     macro = pd.DataFrame(index=yields.index, dtype=float)
     macro["US_3M"] = short_3m
     macro["UST_2Y"] = yields["UST_2Y"]
@@ -207,17 +288,24 @@ def build_ust_market_panel(
     macro["US_2S10S_BP"] = (yields["UST_10Y"] - yields["UST_2Y"]) * 100.0
     macro["US_5S30S_BP"] = (yields["UST_30Y"] - yields["UST_5Y"]) * 100.0
     macro["US_3M10Y_BP"] = (yields["UST_10Y"] - short_3m) * 100.0
+
     if external_macro is not None:
         for c in ("VIX", "DXY", "US_REAL_10Y", "CGB_10Y"):
             if c in external_macro.columns:
-                macro[c] = external_macro[c].reindex(yields.index).ffill()
-    if "VIX" not in macro.columns:
+                macro[c] = pd.to_numeric(external_macro[c], errors="coerce").reindex(yields.index).ffill()
+
+    if "VIX" not in macro.columns or macro["VIX"].isna().all():
+        warnings_list.append("UST_MACRO_FALLBACK: VIX missing from external_macro; defaulted to 18.0")
+        logger.warning(warnings_list[-1])
         macro["VIX"] = 18.0
-    else:
+    elif macro["VIX"].isna().any():
         macro["VIX"] = macro["VIX"].fillna(18.0)
-    if "US_REAL_10Y" not in macro.columns:
+
+    if "US_REAL_10Y" not in macro.columns or macro["US_REAL_10Y"].isna().all():
+        warnings_list.append("UST_MACRO_FALLBACK: US_REAL_10Y missing from external_macro; defaulted to UST_10Y-2.30")
+        logger.warning(warnings_list[-1])
         macro["US_REAL_10Y"] = (yields["UST_10Y"] - 2.30).clip(-1.5, 3.5)
-    else:
+    elif macro["US_REAL_10Y"].isna().any():
         macro["US_REAL_10Y"] = macro["US_REAL_10Y"].fillna((yields["UST_10Y"] - 2.30).clip(-1.5, 3.5))
 
     return USTMarketPanel(
@@ -226,4 +314,6 @@ def build_ust_market_panel(
         short_rate_3m=short_3m,
         macro=macro,
         source=source,
+        raw_observed_mask=raw_obs.reindex(yields.index).fillna(False) if isinstance(raw_obs, pd.DataFrame) else None,
+        source_warnings=tuple(warnings_list),
     )

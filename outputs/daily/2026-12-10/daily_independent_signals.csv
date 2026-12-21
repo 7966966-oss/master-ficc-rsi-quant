@@ -1,0 +1,43 @@
+date,report_group,sub_category_cn,sleeve,code,cn_name,latest_level,level_unit,signal_direction,prev_signal_pct,curr_signal_pct,delta_signal_pct,signal_status,master_sleeve_weight_pct,portfolio_target_weight_pct,current_oms_weight_pct,t1_expected_action,data_freshness,role_and_curve_note
+2026-12-10,债券-中债,中国国债与政金债,cn_bond_pm,CDB_10Y,10年期国开活跃券,1.6667,YTM(%),做多,17.71,17.71,0.0,维持做多,53.61,9.5,9.4,HOLD_IN_BUFFER,CLOSED_OR_FFILL,10Y 基准久期中枢
+2026-12-10,债券-中债,中国国债与政金债,cn_bond_pm,CDB_5Y,5年期国开债,1.4265,YTM(%),做多,32.72,32.72,0.0,维持做多,53.61,17.54,17.3,HOLD_IN_BUFFER,CLOSED_OR_FFILL,5Y 曲线腹地骑乘与久期主力
+2026-12-10,债券-中债,中国国债与政金债,cn_bond_pm,CGB_30Y,30年期超长国债,2.0059,YTM(%),做多,7.7,7.7,0.0,维持做多,53.61,4.13,4.11,HOLD_IN_BUFFER,CLOSED_OR_FFILL,30Y 超长端凸性久期增强
+2026-12-10,债券-中债,中国国债与政金债,cn_bond_pm,CGB_7Y,7年期国债,1.357,YTM(%),做多,23.86,23.86,0.0,维持做多,53.61,12.79,12.64,HOLD_IN_BUFFER,CLOSED_OR_FFILL,7Y 高凸性骑乘配置
+2026-12-10,债券-中债,中国信用债与银行二永,cn_bond_pm,LGFV_AAp_3Y,3Y AA+城投债,1.7394,YTM(%),做多,12.79,12.79,0.0,维持做多,53.61,6.86,7.31,HOLD_IN_BUFFER,CLOSED_OR_FFILL,中短端信用/二永票息底仓
+2026-12-10,债券-中债,中国信用债与银行二永,cn_bond_pm,MTN_AAA_3Y,3Y AAA中票,1.6318,YTM(%),做多,12.51,12.51,0.0,维持做多,53.61,6.71,6.89,HOLD_IN_BUFFER,CLOSED_OR_FFILL,中短端信用/二永票息底仓
+2026-12-10,债券-中债,中国信用债与银行二永,cn_bond_pm,MTN_AAp_3Y,3Y AA+中票,1.6707,YTM(%),做多,12.7,12.7,0.0,维持做多,53.61,6.81,7.32,HOLD_IN_BUFFER,CLOSED_OR_FFILL,中短端信用/二永票息底仓
+2026-12-10,债券-中债,中国信用债与银行二永,cn_bond_pm,BANK_T2_AAA_3Y,3Y AAA-银行二永债,1.4603,YTM(%),不操作,0.0,0.0,0.0,不操作 (观望),53.61,0.0,0.0,FLAT,CLOSED_OR_FFILL,中短信用观望
+2026-12-10,债券-中债,中国信用债与银行二永,cn_bond_pm,BANK_T2_AAA_5Y,5Y AAA-银行二永债,1.6709,YTM(%),不操作,0.0,0.0,0.0,不操作 (观望),53.61,0.0,0.0,FLAT,CLOSED_OR_FFILL,5Y 期限观望
+2026-12-10,债券-中债,中国国债与政金债,cn_bond_pm,CDB_3Y,3年期国开债,1.3822,YTM(%),不操作,0.0,0.0,0.0,不操作 (观望),53.61,0.0,0.0,FLAT,CLOSED_OR_FFILL,3Y 利率观望
+2026-12-10,债券-中债,中国国债与政金债,cn_bond_pm,CGB_10Y,10年期国债,1.5368,YTM(%),不操作,0.0,0.0,0.0,不操作 (观望),53.61,0.0,0.0,FLAT,CLOSED_OR_FFILL,10Y 暂休 (转向 5Y/7Y 骑乘)
+2026-12-10,债券-中债,中国国债与政金债,cn_bond_pm,CGB_1Y,1年期国债,1.1432,YTM(%),不操作,0.0,0.0,0.0,不操作 (观望),53.61,0.0,0.0,FLAT,CLOSED_OR_FFILL,短端观望 (收益让位于中长端)
+2026-12-10,债券-中债,中国国债与政金债,cn_bond_pm,CGB_3Y,3年期国债,1.1567,YTM(%),不操作,0.0,0.0,0.0,不操作 (观望),53.61,0.0,0.0,FLAT,CLOSED_OR_FFILL,3Y 利率观望
+2026-12-10,债券-中债,中国国债与政金债,cn_bond_pm,CGB_5Y,5年期国债,1.2874,YTM(%),不操作,0.0,0.0,0.0,不操作 (观望),53.61,0.0,0.0,FLAT,CLOSED_OR_FFILL,5Y 期限观望
+2026-12-10,债券-中债,中国信用债与银行二永,cn_bond_pm,MTN_AAA_5Y,5Y AAA中票,1.8483,YTM(%),不操作,0.0,0.0,0.0,不操作 (观望),53.61,0.0,0.0,FLAT,CLOSED_OR_FFILL,5Y 期限观望
+2026-12-10,债券-中债,中金所国债期货,cn_bond_pm,T,10年期国债期货(T),1.5368,YTM(%),不操作,0.0,0.0,0.0,不操作 (观望),53.61,0.0,0.0,FLAT,CLOSED_OR_FFILL,国债期货观望 (T)
+2026-12-10,债券-中债,中金所国债期货,cn_bond_pm,TF,5年期国债期货(TF),1.2874,YTM(%),不操作,0.0,0.0,0.0,不操作 (观望),53.61,0.0,0.0,FLAT,CLOSED_OR_FFILL,国债期货观望 (TF)
+2026-12-10,债券-中债,中金所国债期货,cn_bond_pm,TL,30年期国债期货(TL),2.0059,YTM(%),不操作,0.0,0.0,0.0,不操作 (观望),53.61,0.0,0.0,FLAT,CLOSED_OR_FFILL,国债期货观望 (TL)
+2026-12-10,债券-中债,中金所国债期货,cn_bond_pm,TS,2年期国债期货(TS),1.15,YTM(%),不操作,0.0,0.0,0.0,不操作 (观望),53.61,0.0,0.0,FLAT,CLOSED_OR_FFILL,国债期货观望 (TS)
+2026-12-10,债券-中债,中国信用债与银行二永,cn_bond_rv,BANK_T2_AAA_5Y,5Y AAA-银行二永债,1.6709,YTM(%),做多,45.45,45.45,0.0,维持做多,48.15,21.89,21.68,HOLD_IN_BUFFER,CLOSED_OR_FFILL,多二永债 + 空国债期货利差套利腿
+2026-12-10,债券-中债,中金所国债期货,cn_bond_rv,T,10年期国债期货(T),1.5368,YTM(%),做多,8.09,8.09,0.0,维持做多,48.15,3.9,3.83,HOLD_IN_BUFFER,CLOSED_OR_FFILL,曲线做陡/久期多头腿 (T)
+2026-12-10,债券-中债,中金所国债期货,cn_bond_rv,TF,5年期国债期货(TF),1.2874,YTM(%),做空,-33.43,-33.43,0.0,维持做空,48.15,-16.1,-15.83,HOLD_IN_BUFFER,CLOSED_OR_FFILL,对冲二永信用债久期/曲线空头腿 (TF)
+2026-12-10,债券-中债,中金所国债期货,cn_bond_rv,TL,30年期国债期货(TL),2.0059,YTM(%),做多,1.46,1.46,0.0,维持做多,48.15,0.71,0.69,HOLD_IN_BUFFER,CLOSED_OR_FFILL,曲线做陡/久期多头腿 (TL)
+2026-12-10,债券-中债,中金所国债期货,cn_bond_rv,TS,2年期国债期货(TS),1.15,YTM(%),做多,34.17,34.17,0.0,维持做多,48.15,16.46,16.18,HOLD_IN_BUFFER,CLOSED_OR_FFILL,曲线做陡/久期多头腿 (TS)
+2026-12-10,债券-中债,中国信用债与银行二永,cn_bond_rv,BANK_T2_AAA_3Y,3Y AAA-银行二永债,1.4603,YTM(%),不操作,0.0,0.0,0.0,不操作 (观望),48.15,0.0,0.0,FLAT,CLOSED_OR_FFILL,二永相对价值观望
+2026-12-10,债券-美债,美国国债期货 (CME UST),us_treasury,UST_10Y,10年期美债期货 (CME ZN),4.92,YTM(%),做多,7.67,7.67,0.0,维持做多,51.93,3.98,3.98,HOLD_IN_BUFFER,CLOSED_OR_FFILL,"10Y 全球无风险锚 多头 (VIX=21.8, 2s10s=+14bp)"
+2026-12-10,债券-美债,美国国债期货 (CME UST),us_treasury,UST_2Y,2年期美债期货 (CME ZT),4.78,YTM(%),做多,16.93,16.93,0.0,维持做多,51.93,8.79,8.78,HOLD_IN_BUFFER,CLOSED_OR_FFILL,"2Y 短端降息定价 多头 (VIX=21.8, 2s10s=+14bp)"
+2026-12-10,债券-美债,美国国债期货 (CME UST),us_treasury,UST_30Y,30年期超长美债期货 (CME ZB),5.31,YTM(%),做多,4.1,4.1,0.0,维持做多,51.93,2.13,2.13,HOLD_IN_BUFFER,CLOSED_OR_FFILL,"30Y 超长端避险凸性 多头 (VIX=21.8, 2s10s=+14bp)"
+2026-12-10,债券-美债,美国国债期货 (CME UST),us_treasury,UST_5Y,5年期美债期货 (CME ZF),4.78,YTM(%),做多,7.39,7.39,0.0,维持做多,51.93,3.84,3.84,HOLD_IN_BUFFER,CLOSED_OR_FFILL,"5Y 曲线腹地 多头 (VIX=21.8, 2s10s=+14bp)"
+2026-12-10,贵金属-黄金,内盘沪金 (SHFE AU),gold,SHFE_AU,内盘沪金 (SHFE AU 主力),813.24,CNY,做多,7.16,7.16,0.0,维持做多,13.82,0.99,0.99,HOLD_IN_BUFFER,REAL_OPEN,内盘沪金多头 (因果折价 -45bp 修复)
+2026-12-10,贵金属-黄金,外盘黄金 (COMEX GC),gold,XAU_USD,外盘黄金 (COMEX GC / 伦敦金),3798.8,USD,做空,-20.87,-20.87,0.0,维持做空,13.82,-2.88,-2.86,HOLD_IN_BUFFER,REAL_OPEN,外盘 COMEX 金空头腿 (内外盘溢价 -45bp)
+2026-12-10,贵金属-黄金,外盘黄金 (COMEX GC),silver,XAU_USD,外盘黄金 (COMEX GC / 伦敦金),3798.8,USD,做空,-10.99,-10.99,0.0,维持做空,6.6,-0.73,-0.72,HOLD_IN_BUFFER,REAL_OPEN,金银比 GSR=83.6 配对对冲腿
+2026-12-10,贵金属-白银,内盘沪银 (SHFE AG),silver,SHFE_AG,内盘沪银 (SHFE AG 主力),11038.0,CNY,做多,9.54,9.54,0.0,维持做多,6.6,0.63,0.62,HOLD_IN_BUFFER,REAL_OPEN,沪银 13%税后溢价 -93bp + 趋势腿
+2026-12-10,贵金属-白银,外盘白银 (COMEX SI),silver,XAG_USD,外盘白银 (COMEX SI / 伦敦银),45.46,USD,做空,-19.89,-19.89,0.0,维持做空,6.6,-1.31,-1.29,HOLD_IN_BUFFER,REAL_OPEN,外盘白银 COMEX (GSR=83.6)
+2026-12-10,外汇,G10 交叉外汇,fx,AUDUSD,澳元兑美元 (AUD/USD),0.6598,FX,做空,-22.15,-22.15,0.0,维持做空,15.88,-3.52,-3.52,HOLD_IN_BUFFER,REAL_OPEN,G10 利差+动量空头腿 (多美元)
+2026-12-10,外汇,G10 交叉外汇,fx,EURUSD,欧元兑美元 (EUR/USD),1.089,FX,做空,-32.14,-32.14,0.0,维持做空,15.88,-5.1,-5.07,HOLD_IN_BUFFER,REAL_OPEN,G10 利差+动量空头腿 (多美元)
+2026-12-10,外汇,G10 交叉外汇,fx,GBPUSD,英镑兑美元 (GBP/USD),1.3046,FX,做空,-15.4,-15.4,0.0,维持做空,15.88,-2.45,-1.84,HOLD_IN_BUFFER,REAL_OPEN,G10 利差+动量空头腿 (多美元)
+2026-12-10,外汇,G10 交叉外汇,fx,USDCAD,美元兑加元 (USD/CAD),1.4294,FX,做多,5.32,5.32,0.0,维持做多,15.88,0.85,0.99,HOLD_IN_BUFFER,REAL_OPEN,G10 利差+动量多头腿 (多美元)
+2026-12-10,外汇,G10 交叉外汇,fx,USDCHF,美元兑瑞郎 (USD/CHF),0.8535,FX,做多,25.5,25.5,0.0,维持做多,15.88,4.05,4.29,HOLD_IN_BUFFER,REAL_OPEN,G10 利差+动量多头腿 (多美元)
+2026-12-10,外汇,人民币主核 (CNY/CNH),fx,USDCNH,离岸美元兑人民币 (USD/CNH),6.6751,FX,做多,4.08,4.08,0.0,维持做多,15.88,0.65,0.28,HOLD_IN_BUFFER,REAL_OPEN,多美元/空人民币主核 (离在岸差 -1bp)
+2026-12-10,外汇,人民币主核 (CNY/CNH),fx,USDCNY,在岸美元兑人民币 (USD/CNY),6.6758,FX,做多,0.69,0.69,0.0,维持做多,15.88,0.11,0.18,HOLD_IN_BUFFER,REAL_OPEN,多美元/空人民币主核 (离在岸差 -1bp)
+2026-12-10,外汇,G10 交叉外汇,fx,USDJPY,美元兑日元 (USD/JPY),161.096,FX,做多,17.56,17.56,0.0,维持做多,15.88,2.79,2.99,HOLD_IN_BUFFER,REAL_OPEN,G10 利差+动量多头腿 (多美元)

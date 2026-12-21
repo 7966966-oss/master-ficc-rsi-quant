@@ -1,9 +1,10 @@
-"""Unified CLI for Master FICC RSI (6 Sleeves incl. US Treasury) & Shadow Reference Portfolio Platform."""
+"""Unified CLI for Master FICC RSI (6 Sleeves incl. US Treasury) & Stateful Shadow Reference Portfolio Platform."""
 
 from __future__ import annotations
 
 import argparse
 import logging
+import shutil
 import sys
 from pathlib import Path
 
@@ -28,7 +29,12 @@ from src.engine.allocator_backtester import (
     simulate_master_ficc_portfolio,
 )
 from src.portfolio.risk_engine import compare_real_vs_shadow, compute_unified_ficc_risk
-from src.portfolio.shadow_oms import persist_shadow_portfolio, run_shadow_portfolio_simulation
+from src.portfolio.shadow_oms import (
+    generate_next_day_pretrade_blotter,
+    persist_shadow_portfolio,
+    run_shadow_portfolio_simulation,
+    step_shadow_portfolio_incremental,
+)
 from src.portfolio.signal_inspector import inspect_daily_independent_signals
 from src.reporting.master_reports import (
     generate_master_daily_brief,
@@ -48,12 +54,15 @@ def _setup_logging(verbose: bool = False) -> None:
 
 
 def _build_config(args: argparse.Namespace) -> MasterSystemConfig:
-    splits = MasterSplitConfig(
-        shadow_start=getattr(args, "shadow_start", "2025-01-01"),
-    )
+    shadow_start = str(getattr(args, "shadow_start", "2025-01-01"))
+    splits = MasterSplitConfig(shadow_start=shadow_start)
+    if pd.Timestamp(splits.shadow_start) <= pd.Timestamp(splits.wf_end):
+        raise ValueError(
+            f"Strict holdout isolation violated: shadow_start ({splits.shadow_start}) must be strictly > wf_end ({splits.wf_end})."
+        )
     risk = MasterRiskConfig(
         initial_capital_cny=float(getattr(args, "capital_cny", 100_000_000.0)),
-        target_annual_vol=float(getattr(args, "target_vol", 0.070)),
+        target_annual_vol=float(getattr(args, "target_vol", 0.048)),
     )
     rsi = MasterRSIConfig(
         generations=int(getattr(args, "generations", 5)),
@@ -71,26 +80,68 @@ def _build_config(args: argparse.Namespace) -> MasterSystemConfig:
     )
 
 
-def _load_panel(cfg: MasterSystemConfig, synthetic: bool, refresh_bridge: bool, refresh_ust: bool, evolve_ust: bool):
+def _load_panel(
+    cfg: MasterSystemConfig,
+    synthetic: bool,
+    refresh_bridge: bool,
+    refresh_ust: bool,
+    evolve_ust: bool,
+    as_of_date: str = "",
+    allow_stale: bool = False,
+):
     if synthetic:
-        return generate_synthetic_master_panel(cfg.splits, seed=cfg.rsi.random_seed)
-    return load_federated_master_panel(
-        cn_bond_root=cfg.cn_bond_root,
-        global_ficc_root=cfg.global_ficc_root,
-        splits=cfg.splits,
-        risk=cfg.risk,
-        bridge_cache_dir=PROJECT_ROOT / "data_cache" / "bridge",
-        mem_dir=cfg.output_dir / "memory",
-        anti_cheat=cfg.anti_cheat,
-        refresh_bridge=refresh_bridge,
-        refresh_ust=refresh_ust,
-        evolve_ust=evolve_ust,
-        ust_generations=cfg.rsi.ust_generations,
-        seed=cfg.rsi.random_seed,
-    )
+        panel = generate_synthetic_master_panel(cfg.splits, seed=cfg.rsi.random_seed)
+    else:
+        panel = load_federated_master_panel(
+            cn_bond_root=cfg.cn_bond_root,
+            global_ficc_root=cfg.global_ficc_root,
+            splits=cfg.splits,
+            risk=cfg.risk,
+            bridge_cache_dir=PROJECT_ROOT / "data_cache" / "bridge",
+            mem_dir=cfg.output_dir / "memory",
+            anti_cheat=cfg.anti_cheat,
+            refresh_bridge=refresh_bridge,
+            refresh_ust=refresh_ust,
+            evolve_ust=evolve_ust,
+            ust_generations=cfg.rsi.ust_generations,
+            seed=cfg.rsi.random_seed,
+        )
+        if "synthetic" in str(panel.source).lower():
+            raise RuntimeError(f"Refusing synthetic data source ({panel.source!r}) in live FICC mode.")
+
+    if as_of_date:
+        panel = panel.slice_dates(None, as_of_date)
+        if len(panel.dates) < 2:
+            raise ValueError(f"Insufficient panel rows up to --as-of-date {as_of_date}.")
+
+    if (not synthetic) and panel.degraded_warnings:
+        for w in panel.degraded_warnings:
+            logging.warning("[DATA QUALITY] %s", w)
+        if not allow_stale and panel.domain_last_real_date:
+            latest_panel_dt = panel.dates[-1]
+            # Fail fast only if EVERY domain is severely stale (> max_stale_bdays + 5 bdays)
+            stale_bdays = []
+            for dom, d_str in panel.domain_last_real_date.items():
+                try:
+                    bd = len(pd.bdate_range(pd.Timestamp(d_str), latest_panel_dt)) - 1
+                    stale_bdays.append((dom, bd))
+                except Exception:
+                    continue
+            if stale_bdays and all(bd > cfg.risk.max_stale_bdays + 5 for _, bd in stale_bdays):
+                raise RuntimeError(
+                    f"All market data feeds are severely stale ({stale_bdays}). "
+                    "Pass --allow-stale to override or inspect Wind/network connectivity."
+                )
+    return panel
 
 
-def _execute_shadow_and_reports(cfg: MasterSystemConfig, panel, rsi: MasterMetaRSI) -> int:
+def _execute_shadow_and_reports(
+    cfg: MasterSystemConfig,
+    panel,
+    rsi: MasterMetaRSI,
+    incremental: bool = False,
+    rebuild_ledger: bool = False,
+) -> int:
     champ = rsi.champion()
     if champ is None:
         raise RuntimeError("No champion meta-allocator available. Run `run-master` first.")
@@ -117,19 +168,35 @@ def _execute_shadow_and_reports(cfg: MasterSystemConfig, panel, rsi: MasterMetaR
         wf_start=wf_start,
         wf_end=cfg.splits.wf_end,
         out_path=reports_dir / "master_ficc_allocator_report.md",
+        splits=cfg.splits,
     )
 
-    # Replay stateful Shadow OMS Reference Portfolio over 100% OOS window >= shadow_start
-    shadow_res = run_shadow_portfolio_simulation(
-        panel=panel,
-        master_sleeve_weights=clean_weights_full,
-        start_date=cfg.splits.shadow_start,
-        risk=cfg.risk,
-    )
     portfolio_dir = cfg.output_dir / "portfolio"
+    if incremental:
+        shadow_res = step_shadow_portfolio_incremental(
+            portfolio_dir=portfolio_dir,
+            panel=panel,
+            master_sleeve_weights=clean_weights_full,
+            start_date=cfg.splits.shadow_start,
+            risk=cfg.risk,
+            rebuild=rebuild_ledger,
+        )
+    else:
+        shadow_res = run_shadow_portfolio_simulation(
+            panel=panel,
+            master_sleeve_weights=clean_weights_full,
+            start_date=cfg.splits.shadow_start,
+            risk=cfg.risk,
+        )
     saved_ledger = persist_shadow_portfolio(shadow_res, portfolio_dir)
 
     latest_w = clean_weights_full.reindex(panel.dates).ffill().iloc[-1]
+    pending_orders_df = generate_next_day_pretrade_blotter(
+        panel=panel,
+        master_weights_latest=latest_w,
+        shadow=shadow_res,
+        risk=cfg.risk,
+    )
     risk_snap = compute_unified_ficc_risk(
         panel=panel,
         shadow=shadow_res,
@@ -145,10 +212,16 @@ def _execute_shadow_and_reports(cfg: MasterSystemConfig, panel, rsi: MasterMetaR
         master_weights=clean_weights_full,
         risk_cfg=cfg.risk,
         out_path=reports_dir / "SHADOW_PORTFOLIO_REPORT.md",
+        pending_orders_df=pending_orders_df,
     )
 
     daily_dir = cfg.output_dir / "daily" / shadow_res.end_date
-    sig_snap = inspect_daily_independent_signals(panel)
+    sig_snap = inspect_daily_independent_signals(
+        panel=panel,
+        master_weights_latest=latest_w,
+        shadow_res=shadow_res,
+        risk=cfg.risk,
+    )
 
     daily_brief, latest_brief = generate_master_daily_brief(
         panel=panel,
@@ -160,16 +233,19 @@ def _execute_shadow_and_reports(cfg: MasterSystemConfig, panel, rsi: MasterMetaR
         daily_path=daily_dir / "MASTER_FICC_DAILY_BRIEF.md",
         latest_path=reports_dir / "MASTER_FICC_DAILY_BRIEF.md",
         sig_snap=sig_snap,
+        pending_orders_df=pending_orders_df,
     )
 
-    # Save complete daily independent signals & curve term-structure CSVs (both portfolio/ latest & daily/ archive!)
+    # Save complete daily independent signals, curve term-structure & T+1 pre-trade blotter CSVs
     for target_dir in (portfolio_dir, daily_dir):
+        target_dir.mkdir(parents=True, exist_ok=True)
         sig_snap.all_signals_df.to_csv(target_dir / "daily_independent_signals.csv", index=False)
         sig_snap.engine_summary_df.to_csv(target_dir / "daily_engine_signals_summary.csv", index=False)
         sig_snap.cn_curve_panel_df.to_csv(target_dir / "cn_yield_curve_term_structure.csv", index=False)
         sig_snap.us_curve_panel_df.to_csv(target_dir / "us_yield_curve_term_structure.csv", index=False)
+        pending_orders_df.to_csv(target_dir / "pending_orders_next_day.csv", index=False)
 
-    # Save complete daily archive bundle (categorized holdings + today's position & category changes!)
+    # Save self-contained daily archive bundle (holdings + daily changes + state.json + shadow report)
     shadow_res.category_summary_df.to_csv(daily_dir / "categorized_positions_summary.csv", index=False)
     shadow_res.positions_df.to_csv(daily_dir / "positions_snapshot.csv", index=False)
     today_pos = shadow_res.daily_position_changes_df[shadow_res.daily_position_changes_df["date"] == shadow_res.end_date]
@@ -183,20 +259,24 @@ def _execute_shadow_and_reports(cfg: MasterSystemConfig, panel, rsi: MasterMetaR
     today_cat.to_csv(daily_dir / "daily_category_changes_today.csv", index=False)
     recent_pos_chg.to_csv(daily_dir / "recent_daily_changes.csv", index=False)
     shadow_res.trades_df.tail(50).to_csv(daily_dir / "recent_trades.csv", index=False)
+    shutil.copy2(saved_ledger["state"], daily_dir / "state.json")
+    shutil.copy2(shadow_rep, daily_dir / "SHADOW_PORTFOLIO_REPORT.md")
 
+    n_actionable_t1 = int((pending_orders_df["action"] != "HOLD_IN_BUFFER").sum()) if len(pending_orders_df) else 0
     logging.info("=" * 72)
     logging.info("MASTER FICC 6-SLEEVE SHADOW PORTFOLIO COMPLETE (%s -> %s)", shadow_res.start_date, shadow_res.end_date)
     logging.info("  Champion Allocator   : %s (%s)", champ.spec.allocator_id, champ.family)
     logging.info("  UST L1 Champion      : %s", panel.champion_ids.get("us_treasury", "N/A"))
     logging.info("  Final Equity (CNY)   : ¥%.4f 亿 (NAV %.4f)", shadow_res.final_equity_cny / 1e8, shadow_res.final_nav)
-    logging.info("  Accounting Residual  : ¥%.6f (exact double-entry check)", shadow_res.accounting_residual_cny)
-    logging.info("  Total OMS Tickets    : %d | Open Positions: %d", len(shadow_res.trades_df), len(shadow_res.open_positions))
-    logging.info("  95%% Daily VaR        : %.2f%% (%.2f万 CNY)", risk_snap.var95_daily_pct * 100.0, risk_snap.var95_daily_wan_cny)
+    logging.info("  Double-Entry Check   : residual=¥%.6f (max_daily=¥%.6f)", shadow_res.accounting_residual_cny, shadow_res.max_daily_residual_cny)
+    logging.info("  Total OMS Tickets    : %d | Open Positions: %d | T+1 Pending Orders: %d", len(shadow_res.trades_df), len(shadow_res.open_positions), n_actionable_t1)
+    logging.info("  95%% Holdings VaR     : %.2f%% (%.2f万 CNY) | Margin Util: %.1f%%", risk_snap.var95_daily_pct * 100.0, risk_snap.var95_daily_wan_cny, risk_snap.margin_utilization_pct)
     logging.info("  Bond DV01 (CN / US)  : CN %+.2f万/bp | US %+.2f万/bp | Total %+.2f万/bp",
                  risk_snap.bond_dv01_wan_per_bp, risk_snap.ust_dv01_wan_per_bp, risk_snap.total_bond_dv01_wan_per_bp)
     logging.info("  Daily Brief          : %s", daily_brief)
     logging.info("  Shadow Report        : %s", shadow_rep)
     logging.info("  RSI Allocator Report : %s", rsi_rep)
+    logging.info("  T+1 Pre-Trade Blotter: %s", portfolio_dir / "pending_orders_next_day.csv")
     logging.info("  Ledger Directory     : %s", saved_ledger["state"].parent)
     logging.info("=" * 72)
     return 0
@@ -209,13 +289,15 @@ def cmd_run_master(args: argparse.Namespace) -> int:
         synthetic=args.synthetic,
         refresh_bridge=not args.no_refresh_bridge,
         refresh_ust=not args.no_refresh_ust,
-        evolve_ust=bool(args.fresh),
+        evolve_ust=bool(args.fresh or args.evolve_ust),
+        as_of_date=args.as_of_date,
+        allow_stale=args.allow_stale,
     )
     mem_dir = cfg.output_dir / "memory"
     rsi = MasterMetaRSI(cfg) if args.fresh else MasterMetaRSI.load(cfg, mem_dir)
     rsi.run(panel)
     rsi.save(mem_dir)
-    return _execute_shadow_and_reports(cfg, panel, rsi)
+    return _execute_shadow_and_reports(cfg, panel, rsi, incremental=False, rebuild_ledger=True)
 
 
 def cmd_daily_step(args: argparse.Namespace) -> int:
@@ -226,6 +308,8 @@ def cmd_daily_step(args: argparse.Namespace) -> int:
         refresh_bridge=not args.no_refresh_bridge,
         refresh_ust=not args.no_refresh_ust,
         evolve_ust=False,
+        as_of_date=args.as_of_date,
+        allow_stale=args.allow_stale,
     )
     mem_dir = cfg.output_dir / "memory"
     rsi = MasterMetaRSI.load(cfg, mem_dir)
@@ -233,7 +317,11 @@ def cmd_daily_step(args: argparse.Namespace) -> int:
         logging.warning("No persisted Meta-Allocator champion found in %s; running initial evolution...", mem_dir)
         rsi.run(panel)
         rsi.save(mem_dir)
-    return _execute_shadow_and_reports(cfg, panel, rsi)
+    return _execute_shadow_and_reports(
+        cfg, panel, rsi,
+        incremental=not bool(args.rebuild_ledger),
+        rebuild_ledger=bool(args.rebuild_ledger),
+    )
 
 
 def cmd_compare_real(args: argparse.Namespace) -> int:
@@ -271,6 +359,8 @@ def cmd_test_wind(args: argparse.Namespace) -> int:
                  res.get("ok"), res.get("edb_ok"), res.get("edb_last_date"), res.get("wsq_ok"))
     if res.get("edb_latest"):
         logging.info("  Wind EDB Latest : %s", res["edb_latest"])
+    if res.get("edb_last_dates"):
+        logging.info("  Wind EDB Dates  : %s", res["edb_last_dates"])
     if res.get("wsq_latest"):
         logging.info("  Wind WSQ Live   : %s", res["wsq_latest"])
     if not res.get("ok"):
@@ -288,8 +378,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     def _add_common(p: argparse.ArgumentParser) -> None:
         p.add_argument("--capital-cny", type=float, default=100_000_000.0, help="Initial capital in CNY (default 100M).")
-        p.add_argument("--target-vol", type=float, default=0.070, help="Target annual portfolio vol (default 0.070).")
-        p.add_argument("--shadow-start", type=str, default="2025-01-01", help="Shadow portfolio replay start date.")
+        p.add_argument("--target-vol", type=float, default=0.048, help="Target annual portfolio vol (default 0.048).")
+        p.add_argument("--shadow-start", type=str, default="2025-01-01", help="Shadow portfolio replay start date (> wf_end).")
+        p.add_argument("--as-of-date", type=str, default="", help="Optional point-in-time cutoff date (YYYY-MM-DD).")
+        p.add_argument("--allow-stale", action="store_true", help="Allow running even if all data feeds appear stale.")
         p.add_argument("--cn-bond-root", type=str, default=str(DEFAULT_CN_BOND_ROOT))
         p.add_argument("--global-ficc-root", type=str, default=str(DEFAULT_GLOBAL_FICC_ROOT))
         p.add_argument("--output-dir", type=str, default=str(PROJECT_ROOT / "outputs"))
@@ -304,10 +396,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--ust-generations", type=int, default=3)
     p_run.add_argument("--seed", type=int, default=42)
     p_run.add_argument("--fresh", action="store_true", help="Start fresh UST & Meta-Allocator archives.")
+    p_run.add_argument("--evolve-ust", action="store_true", help="Re-evolve UST Layer-1 champion without wiping Layer-2 archive.")
     p_run.set_defaults(func=cmd_run_master)
 
-    p_step = sub.add_parser("daily-step", help="Refresh US Treasury + sibling signals and step Shadow Portfolio EOD.")
+    p_step = sub.add_parser("daily-step", help="Refresh real FICC data & incrementally step Shadow Portfolio EOD + emit T+1 blotter.")
     _add_common(p_step)
+    p_step.add_argument("--rebuild-ledger", action="store_true", help="Rebuild Shadow OMS ledger from scratch instead of incremental append.")
     p_step.set_defaults(func=cmd_daily_step)
 
     p_cmp = sub.add_parser("compare-real", help="Compare a real portfolio NAV CSV against the Shadow Reference Portfolio.")

@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Callable
 
 import numpy as np
 import pandas as pd
-from scipy.stats import norm
 
 from config import (
     ALL_SLEEVES,
@@ -20,6 +18,11 @@ from config import (
 )
 from src.data.bridge import MasterFICCPanel
 from src.engine.auditor import audit_source_code, audit_zero_lookahead
+from src.engine.metrics import (
+    apply_calendar_rebalance_buffer,
+    compute_deflated_sharpe,
+    compute_return_stats,
+)
 
 
 @dataclass(frozen=True)
@@ -54,7 +57,7 @@ class MasterPerformanceMetrics:
 
 @dataclass(frozen=True)
 class MasterBacktestTrace:
-    sleeve_weights: pd.DataFrame          # 5-sleeve capital allocation weights
+    sleeve_weights: pd.DataFrame          # 6-sleeve capital allocation weights
     net_returns: pd.Series                # Total CNY-base daily portfolio return
     sleeve_contribs: pd.DataFrame         # Daily CNY return contribution per sleeve
     collateral_carry: pd.Series           # Daily CNY money-market yield on unencumbered margin cash
@@ -77,26 +80,18 @@ class MetaAllocatorEvalResult:
     wf_win_window_ratio: float
     rejection_reasons: list[str] = field(default_factory=list)
     diagnostic_summary: str = ""
+    max_asset_class_mrc_pct: float = 0.0
+    wf_excess_returns: pd.Series | None = None
 
 
 # --- Strictly Causal Cross-Sleeve Primitives ---
 def apply_rebalance_buffer(weights: pd.DataFrame, rebal_freq: int = 10, buffer_l1: float = 0.08) -> pd.DataFrame:
-    freq = max(1, int(rebal_freq))
-    buf = max(0.0, float(buffer_l1))
-    arr = weights.fillna(0.0).to_numpy(dtype=float)
-    out = np.zeros_like(arr)
-    cur = np.zeros(arr.shape[1], dtype=float)
-    for i in range(len(arr)):
-        tgt = arr[i]
-        if i == 0 or (i % freq == 0 and float(np.abs(tgt - cur).sum()) >= buf):
-            cur = tgt.copy()
-        out[i] = cur
-    return pd.DataFrame(out, index=weights.index, columns=weights.columns)
+    return apply_calendar_rebalance_buffer(weights, rebal_freq=rebal_freq, buffer_l1=buffer_l1)
 
 
-def inverse_vol_weights(sleeve_rets: pd.DataFrame, vol_window: int = 60, floor_vol: float = 0.025) -> pd.DataFrame:
+def inverse_vol_weights(sleeve_rets: pd.DataFrame, vol_window: int = 60, floor_vol: float = 0.015) -> pd.DataFrame:
     w = max(15, int(vol_window))
-    vol = (sleeve_rets.rolling(w, min_periods=max(10, w // 3)).std() * np.sqrt(250.0)).clip(lower=floor_vol).fillna(0.08)
+    vol = (sleeve_rets.rolling(w, min_periods=max(10, w // 3)).std() * np.sqrt(250.0)).clip(lower=floor_vol).fillna(0.06)
     inv = 1.0 / vol
     return inv.div(inv.sum(axis=1).replace(0.0, np.nan), axis=0).fillna(1.0 / len(sleeve_rets.columns))
 
@@ -111,7 +106,7 @@ def corr_adjusted_risk_parity(sleeve_rets: pd.DataFrame, vol_window: int = 60, c
     out = np.zeros_like(iv_arr)
     n, k = arr.shape
     for i in range(n):
-        if i < cw:
+        if i < cw - 1:
             out[i] = iv_arr[i]
             continue
         sub = arr[i - cw + 1 : i + 1]
@@ -121,7 +116,6 @@ def corr_adjusted_risk_parity(sleeve_rets: pd.DataFrame, vol_window: int = 60, c
             continue
         cmat = np.corrcoef(sub, rowvar=False)
         cmat = np.nan_to_num(cmat, nan=0.0)
-        # Penalize average positive correlation with other sleeves
         avg_pos_corr = np.clip((np.sum(np.maximum(0.0, cmat), axis=1) - 1.0) / max(1, k - 1), 0.0, 0.9)
         adj = iv_arr[i] / (1.0 + 0.85 * avg_pos_corr)
         s = float(np.sum(adj))
@@ -132,15 +126,14 @@ def corr_adjusted_risk_parity(sleeve_rets: pd.DataFrame, vol_window: int = 60, c
 def scale_to_target_vol(
     weights: pd.DataFrame,
     sleeve_rets: pd.DataFrame,
-    target_vol: float = 0.07,
+    target_vol: float = 0.048,
     vol_window: int = 45,
-    max_total: float = 1.80,
+    max_total: float = 1.90,
 ) -> pd.DataFrame:
-    """Scale 5-sleeve weights cleanly to hit Balanced All-Weather FICC target volatility (6%-8%)."""
+    """Scale 6-sleeve weights cleanly to hit Balanced All-Weather FICC target volatility."""
     w_win = max(15, int(vol_window))
-    # Causal portfolio return under lagged weights
     pr = (weights.shift(1).fillna(0.0) * sleeve_rets.fillna(0.0)).sum(axis=1)
-    rv = (pr.rolling(w_win, min_periods=max(10, w_win // 2)).std() * np.sqrt(250.0)).clip(lower=0.020)
+    rv = (pr.rolling(w_win, min_periods=max(10, w_win // 2)).std() * np.sqrt(250.0)).clip(lower=0.012)
     scale = (float(target_vol) / rv).clip(lower=0.45, upper=float(max_total)).fillna(1.0)
     scaled = weights.mul(scale, axis=0)
     tot = scaled.abs().sum(axis=1)
@@ -150,6 +143,10 @@ def scale_to_target_vol(
 
 class CompiledMetaAllocator:
     def __init__(self, spec: MetaAllocatorSpec) -> None:
+        # Enforce AST security & anti-lookahead audit BEFORE exec()!
+        ast_r = audit_source_code(spec.code)
+        if not ast_r.passed:
+            raise ValueError(f"Meta-allocator AST audit failed: {ast_r.violations}")
         self.spec = spec
         self.allocator_id = spec.allocator_id
         self.family = spec.family
@@ -190,37 +187,30 @@ class CompiledMetaAllocator:
 
 
 def enforce_master_sleeve_constraints(raw_w: pd.DataFrame, risk: MasterRiskConfig) -> pd.DataFrame:
+    """Project each row onto {w: min_w <= w_i <= max_w, sum(w) <= max_total} without ever breaching min_w."""
     w = raw_w.reindex(columns=list(ALL_SLEEVES)).fillna(0.0).replace([np.inf, -np.inf], 0.0)
-    # Sleeves are long-only risk-budget allocations (individual sleeves handle long/short internally)
-    w = w.clip(lower=risk.min_sleeve_weight, upper=risk.max_sleeve_weight)
-    tot = w.sum(axis=1)
-    cap = np.where(tot > risk.max_total_sleeve_weight, risk.max_total_sleeve_weight / tot.clip(lower=1e-9), 1.0)
-    return w.mul(cap, axis=0)
+    lo = float(risk.min_sleeve_weight)
+    hi = float(risk.max_sleeve_weight)
+    cap_tot = float(risk.max_total_sleeve_weight)
+    k = len(ALL_SLEEVES)
+    if lo * k > cap_tot + 1e-9:
+        lo = cap_tot / k
+
+    arr = np.clip(w.to_numpy(dtype=float), lo, hi)
+    # Exact water-filling / box-constrained reduction ONLY on excess above `lo` when row sum > cap_tot
+    row_sums = arr.sum(axis=1)
+    over = row_sums > cap_tot
+    if np.any(over):
+        excess_above_lo = np.maximum(arr[over] - lo, 0.0)
+        budget_above_lo = max(0.0, cap_tot - lo * k)
+        sum_ex = excess_above_lo.sum(axis=1, keepdims=True)
+        scale = np.where(sum_ex > 1e-12, budget_above_lo / np.maximum(sum_ex, 1e-12), 0.0)
+        arr[over] = lo + excess_above_lo * scale
+    return pd.DataFrame(arr, index=w.index, columns=list(ALL_SLEEVES))
 
 
 def compute_master_dsr(returns: pd.Series, n_trials: int, sharpe_trials_std_daily: float = 0.02) -> float:
-    r = returns.dropna().to_numpy(dtype=float)
-    n = len(r)
-    if n < 30:
-        return 0.0
-    sd = float(np.std(r, ddof=1))
-    if sd <= 1e-12:
-        return 0.0
-    sr_d = float(np.mean(r)) / sd
-    skew = float(pd.Series(r).skew()) if n > 3 else 0.0
-    kurt = float(pd.Series(r).kurt()) + 3.0 if n > 4 else 3.0
-    if not np.isfinite(skew):
-        skew = 0.0
-    if not np.isfinite(kurt):
-        kurt = 3.0
-    t = max(1, int(n_trials))
-    if t == 1:
-        sr_star = 0.0
-    else:
-        g = 0.5772156649
-        sr_star = sharpe_trials_std_daily * ((1.0 - g) * norm.ppf(1.0 - 1.0 / t) + g * norm.ppf(1.0 - 1.0 / (t * math.e)))
-    denom = math.sqrt(max(1e-6, 1.0 - skew * sr_d + ((kurt - 1.0) / 4.0) * (sr_d ** 2)))
-    return float(np.clip(norm.cdf((sr_d - sr_star) * math.sqrt(max(1.0, n - 1.0)) / denom), 0.0, 1.0))
+    return compute_deflated_sharpe(returns, n_trials=n_trials, sharpe_trials_std_daily=sharpe_trials_std_daily)
 
 
 def compute_master_metrics(
@@ -232,42 +222,36 @@ def compute_master_metrics(
     dr007_series: pd.Series,
     n_trials: int = 1,
     trading_days: float = 250.0,
+    sharpe_trials_std_daily: float = 0.02,
 ) -> MasterPerformanceMetrics:
     r = net_returns.fillna(0.0)
     n = len(r)
     if n < 5:
         return MasterPerformanceMetrics(n, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
-    rf_daily = (dr007_series.reindex(r.index).ffill().fillna(1.80) / 100.0) / trading_days
-    excess = r - rf_daily
-    eq = (1.0 + r).cumprod()
-    tot_ret = float(eq.iloc[-1] - 1.0)
-    years = max(n / trading_days, 1e-6)
-    cagr = float((max(eq.iloc[-1], 1e-9)) ** (1.0 / years) - 1.0)
-    vol = float(r.std(ddof=1) * math.sqrt(trading_days))
-    sharpe = float((excess.mean() * trading_days) / vol) if vol > 1e-9 else 0.0
-    down = excess[excess < 0.0]
-    dvol = float(down.std(ddof=1) * math.sqrt(trading_days)) if len(down) > 5 else vol
-    sortino = float((excess.mean() * trading_days) / dvol) if dvol > 1e-9 else 0.0
-    dd = eq / eq.cummax() - 1.0
-    max_dd = float(dd.min())
-    calmar = float(cagr / abs(max_dd)) if abs(max_dd) > 1e-6 else 0.0
-    dsr = compute_master_dsr(excess, n_trials=n_trials)
-
+    st = compute_return_stats(
+        returns=r,
+        dr007_series=dr007_series,
+        is_excess_return=False,
+        n_trials=n_trials,
+        sharpe_trials_std_daily=sharpe_trials_std_daily,
+        fallback_ppy=trading_days,
+    )
+    ppy = st["ppy"]
     return MasterPerformanceMetrics(
         n_days=n,
-        total_return=tot_ret,
-        cagr=cagr,
-        annual_vol=vol,
-        sharpe=sharpe,
-        sortino=sortino,
-        calmar=calmar,
-        max_drawdown=max_dd,
-        annual_turnover=float(turnover.fillna(0.0).mean() * trading_days),
+        total_return=st["total_return"],
+        cagr=st["cagr"],
+        annual_vol=st["annual_vol"],
+        sharpe=st["sharpe"],
+        sortino=st["sortino"],
+        calmar=st["calmar"],
+        max_drawdown=st["max_drawdown"],
+        annual_turnover=float(turnover.fillna(0.0).mean() * ppy),
         avg_total_weight=float(total_weight.fillna(0.0).mean()),
-        collateral_carry_ann_pct=float(collateral_carry.fillna(0.0).mean() * trading_days * 100.0),
-        rebal_cost_ann_pct=float(rebal_cost.fillna(0.0).mean() * trading_days * 100.0),
-        dsr_prob=dsr,
+        collateral_carry_ann_pct=float(collateral_carry.fillna(0.0).mean() * ppy * 100.0),
+        rebal_cost_ann_pct=float(rebal_cost.fillna(0.0).mean() * ppy * 100.0),
+        dsr_prob=st["dsr_prob"],
     )
 
 
@@ -277,8 +261,9 @@ def simulate_master_ficc_portfolio(
     risk: MasterRiskConfig,
     cost_multiplier: float = 1.0,
     n_trials: int = 1,
+    sharpe_trials_std_daily: float = 0.02,
 ) -> MasterBacktestTrace:
-    """Simulate CNY-base 5-Sleeve Master FICC Portfolio with exact idle-margin DR007 cash carry."""
+    """Simulate CNY-base 6-Sleeve Master FICC Portfolio with ACT/365 idle-margin DR007 cash carry."""
     w = enforce_master_sleeve_constraints(raw_weights, risk=risk)
     w_exec = w.shift(1).fillna(0.0)
     dw = w_exec.diff().fillna(w_exec.abs()).abs()
@@ -286,13 +271,18 @@ def simulate_master_ficc_portfolio(
     s_rets = panel.sleeve_returns_2x_cny if cost_multiplier >= 1.99 else panel.sleeve_returns_cny
     contribs = w_exec * s_rets.reindex(index=panel.dates, columns=list(ALL_SLEEVES)).fillna(0.0)
 
-    # Idle CNY collateral cash backing margin sleeves earns DR007 - haircut (strictly causal shift(1))
+    # Idle CNY collateral cash backing margin sleeves earns DR007 - haircut (ACT/365, strictly causal shift(1))
+    # Note: cn_bond_pm & cn_bond_rv have SLEEVE_MARGIN_REQUIREMENT=1.00 so their internal DR007 is never double-counted.
     margin_vec = pd.Series({k: SLEEVE_MARGIN_REQUIREMENT[k] for k in ALL_SLEEVES})
     margin_used = (w_exec.mul(margin_vec, axis=1)).sum(axis=1)
     idle_cash_wt = (1.0 - margin_used).clip(lower=0.0, upper=1.0)
+    dt_days = pd.DatetimeIndex(panel.dates).to_series().diff().dt.days.fillna(1.0).clip(lower=1.0, upper=10.0)
+    yf_s = pd.Series(dt_days.to_numpy(dtype=float) / 365.0, index=panel.dates)
     dr007_lag = panel.macro["DR007"].shift(1).ffill().fillna(1.80)
-    coll_rate = ((dr007_lag - risk.collateral_haircut_bps / 100.0).clip(lower=0.5) / 100.0) / risk.trading_days_per_year
+    coll_rate = ((dr007_lag - risk.collateral_haircut_bps / 100.0).clip(lower=0.5) / 100.0) * yf_s
     coll_carry = idle_cash_wt * coll_rate
+    if len(coll_carry) > 0:
+        coll_carry.iloc[0] = 0.0
 
     rebal_cost = -dw.sum(axis=1) * ((risk.rebalance_cost_bps * float(cost_multiplier)) / 10_000.0)
     net_r = (contribs.sum(axis=1) + coll_carry + rebal_cost).clip(-0.15, 0.15)
@@ -302,7 +292,9 @@ def simulate_master_ficc_portfolio(
     metrics = compute_master_metrics(
         net_returns=net_r, turnover=turnover, total_weight=tot_w,
         collateral_carry=coll_carry, rebal_cost=rebal_cost,
-        dr007_series=panel.macro["DR007"], n_trials=n_trials, trading_days=risk.trading_days_per_year,
+        dr007_series=panel.macro["DR007"], n_trials=n_trials,
+        trading_days=risk.trading_days_per_year,
+        sharpe_trials_std_daily=sharpe_trials_std_daily,
     )
     return MasterBacktestTrace(
         sleeve_weights=w, net_returns=net_r, sleeve_contribs=contribs,
@@ -310,8 +302,60 @@ def simulate_master_ficc_portfolio(
     )
 
 
+def _compute_wf_max_asset_class_mrc(
+    trace: MasterBacktestTrace,
+    visible: MasterFICCPanel,
+    wf_start: str,
+    wf_end: str,
+) -> float:
+    """Compute maximum single asset-class Marginal Risk Contribution (Bonds / Metals / FX) over WF."""
+    s_ret = visible.sleeve_returns_cny.loc[wf_start:wf_end][list(ALL_SLEEVES)].fillna(0.0)
+    w_mean = trace.sleeve_weights.loc[wf_start:wf_end][list(ALL_SLEEVES)].mean(axis=0).to_numpy(dtype=float)
+    if len(s_ret) < 20:
+        return 0.0
+    cov = s_ret.cov().fillna(0.0).to_numpy(dtype=float)
+    port_var = float(w_mean @ cov @ w_mean)
+    if port_var <= 1e-12:
+        return 0.0
+    comp_var = w_mean * (cov @ w_mean)
+    mrc = {sk: float((comp_var[i] / port_var) * 100.0) for i, sk in enumerate(ALL_SLEEVES)}
+    bonds_mrc = mrc["cn_bond_pm"] + mrc["cn_bond_rv"] + mrc["us_treasury"]
+    metals_mrc = mrc["gold"] + mrc["silver"]
+    fx_mrc = mrc["fx"]
+    return max(bonds_mrc, metals_mrc, fx_mrc)
+
+
+def compute_meta_fitness(
+    dev_sr: float,
+    wf_sr: float,
+    wf_2x_sr: float,
+    wf_vol: float,
+    plateau: float,
+    win_ratio: float,
+    dsr_prob: float,
+    n_params: int,
+    risk: MasterRiskConfig,
+    anti_cheat: MasterAntiCheatConfig,
+    family: str = "",
+) -> float:
+    """Balanced Dev+WF fitness function with fair complexity & feasible target-vol deviation penalties."""
+    vol_dev_pen = max(0.0, abs(wf_vol - risk.target_annual_vol) - 0.015) * 3.5
+    # Prevent fixed_anchor from gaming complexity penalty by hiding 6 static sleeve weights in code
+    eff_params = max(n_params, 6) if family == "fixed_anchor" else n_params
+    return float(
+        0.35 * dev_sr
+        + 0.35 * wf_sr
+        + 0.30 * wf_2x_sr
+        + 0.20 * plateau
+        + 0.15 * win_ratio
+        + 0.15 * dsr_prob
+        - vol_dev_pen
+        - anti_cheat.complexity_penalty_per_param * eff_params
+    )
+
+
 def evaluate_meta_allocator_for_rsi(
-    allocator: CompiledMetaAllocator,
+    allocator: CompiledMetaAllocator | MetaAllocatorSpec,
     panel: MasterFICCPanel,
     splits: MasterSplitConfig,
     risk: MasterRiskConfig,
@@ -320,24 +364,49 @@ def evaluate_meta_allocator_for_rsi(
     source_code: str = "",
 ) -> MetaAllocatorEvalResult:
     """Ironclad sandbox evaluation strictly on Dev + Walk-Forward (Shadow Holdout >= 2025-01-01 hidden!)."""
-    if anti_cheat.enforce_ast_audit and source_code:
-        ast_r = audit_source_code(source_code)
+    if isinstance(allocator, MetaAllocatorSpec):
+        spec = allocator
+        code_to_audit = source_code or spec.code
+        aid, fam, params_dict = spec.allocator_id, spec.family, dict(spec.params)
+    else:
+        spec = allocator.spec
+        code_to_audit = source_code or spec.code
+        aid, fam, params_dict = allocator.allocator_id, allocator.family, dict(allocator.params)
+
+    # 1. Static AST audit strictly BEFORE compiling/executing code
+    if anti_cheat.enforce_ast_audit and code_to_audit:
+        ast_r = audit_source_code(code_to_audit)
         if not ast_r.passed:
             return MetaAllocatorEvalResult(
-                allocator.allocator_id, allocator.family, False, False, -99.0,
+                aid, fam, False, False, -99.0,
                 None, None, None, 0.0, 0.0, ast_r.violations, f"AST failed: {ast_r.violations}",
             )
 
+    if len(params_dict) > anti_cheat.max_params:
+        reason = f"TOO_MANY_PARAMS({len(params_dict)}>{anti_cheat.max_params})"
+        return MetaAllocatorEvalResult(
+            aid, fam, False, False, -99.0,
+            None, None, None, 0.0, 0.0, [reason], f"Param cap failed: {reason}",
+        )
+
+    try:
+        compiled = CompiledMetaAllocator(spec) if isinstance(allocator, MetaAllocatorSpec) else allocator
+    except Exception as exc:
+        return MetaAllocatorEvalResult(
+            aid, fam, False, False, -99.0,
+            None, None, None, 0.0, 0.0, [f"COMPILE_ERROR: {exc}"], f"Compile failed: {exc}",
+        )
+
     visible = panel.slice_dates(splits.start_date, splits.wf_end)
     if anti_cheat.enforce_prefix_truncation_test:
-        dyn = audit_zero_lookahead(allocator.generate_weights, visible, probe_count=anti_cheat.prefix_probe_count)
+        dyn = audit_zero_lookahead(compiled.generate_weights, visible, probe_count=anti_cheat.prefix_probe_count)
         if not dyn.passed:
             return MetaAllocatorEvalResult(
-                allocator.allocator_id, allocator.family, False, False, -99.0,
+                aid, fam, False, False, -99.0,
                 None, None, None, 0.0, 0.0, dyn.violations, f"Lookahead failed: {dyn.violations}",
             )
 
-    raw_w = allocator.generate_weights(visible)
+    raw_w = compiled.generate_weights(visible)
     t1 = simulate_master_ficc_portfolio(raw_w, visible, risk=risk, cost_multiplier=1.0, n_trials=n_trials_so_far)
     t2 = simulate_master_ficc_portfolio(raw_w, visible, risk=risk, cost_multiplier=risk.stress_cost_multiplier, n_trials=n_trials_so_far)
 
@@ -355,8 +424,12 @@ def evaluate_meta_allocator_for_rsi(
     wf_m = _sub(t1, wf_start, splits.wf_end, n_trials_so_far)
     wf_2x = _sub(t2, wf_start, splits.wf_end, n_trials_so_far)
 
-    # 6M rolling positive window consistency
     wf_r = t1.net_returns.loc[wf_start : splits.wf_end]
+    wf_dt_days = pd.DatetimeIndex(wf_r.index).to_series().diff().dt.days.fillna(1.0).clip(lower=1.0, upper=10.0)
+    wf_rf = (dr.reindex(wf_r.index).ffill().fillna(1.80) / 100.0) * pd.Series(wf_dt_days.to_numpy(dtype=float) / 365.0, index=wf_r.index)
+    wf_excess = wf_r - wf_rf
+
+    # 6M rolling positive window consistency
     step = max(40, splits.wf_step_days)
     wins, tots = 0, 0
     for i in range(0, max(1, len(wf_r) - step // 2), step):
@@ -367,25 +440,36 @@ def evaluate_meta_allocator_for_rsi(
                 wins += 1
     win_ratio = wins / tots if tots > 0 else 0.0
 
-    # +/-10% parameter plateau stability
+    # +/-10% parameter plateau stability across ALL non-bool numeric parameters (returns 0.0 if base_sr <= 0.15!)
     base_sr = wf_m.sharpe
     pert: list[float] = []
-    if allocator.params and base_sr > 0.15:
-        for k, v in list(allocator.params.items())[:4]:
-            if not isinstance(v, (int, float)) or abs(float(v)) < 1e-6:
+    if compiled.params and base_sr > 0.15:
+        pct = anti_cheat.param_perturbation_pct
+        for k, v in compiled.params.items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or abs(float(v)) < 1e-6:
                 continue
-            for mult in (1.0 - anti_cheat.param_perturbation_pct, 1.0 + anti_cheat.param_perturbation_pct):
-                pc = dict(allocator.params)
-                pc[k] = max(5, int(round(v * mult))) if isinstance(v, int) else float(v * mult)
+            if isinstance(v, int):
+                step_i = max(1, int(round(abs(v) * pct)))
+                cand_vals = (max(1, v - step_i), v + step_i)
+            else:
+                cand_vals = (float(v * (1.0 - pct)), float(v * (1.0 + pct)))
+            for nv in cand_vals:
+                pc = dict(compiled.params)
+                pc[k] = nv
                 try:
-                    pt = simulate_master_ficc_portfolio(allocator.clone_with_params(pc).generate_weights(visible), visible, risk=risk, cost_multiplier=1.0)
+                    pt = simulate_master_ficc_portfolio(compiled.clone_with_params(pc).generate_weights(visible), visible, risk=risk, cost_multiplier=1.0)
                     pm = _sub(pt, wf_start, splits.wf_end, 1)
                     pert.append(pm.sharpe)
                 except Exception:
                     pert.append(0.0)
-    plateau = float(np.clip(np.median(pert) / max(base_sr, 1e-6), 0.0, 1.2)) if pert else 1.0
+    plateau = float(np.clip(np.median(pert) / max(base_sr, 1e-6), 0.0, 1.2)) if pert else 0.0
+
+    max_mrc = _compute_wf_max_asset_class_mrc(t1, visible, wf_start, splits.wf_end)
+    mrc_cap = min(float(risk.max_asset_class_mrc_pct), float(anti_cheat.max_asset_class_mrc_pct))
 
     reasons: list[str] = []
+    if dev_m.sharpe < anti_cheat.min_dev_sharpe_promotion:
+        reasons.append(f"LOW_DEV_SHARPE({dev_m.sharpe:.2f}<{anti_cheat.min_dev_sharpe_promotion:.2f})")
     if wf_m.sharpe < anti_cheat.min_wf_sharpe_promotion:
         reasons.append(f"LOW_WF_SHARPE({wf_m.sharpe:.2f}<{anti_cheat.min_wf_sharpe_promotion:.2f})")
     if wf_2x.sharpe < anti_cheat.min_wf_sharpe_promotion * 0.70:
@@ -396,27 +480,22 @@ def evaluate_meta_allocator_for_rsi(
         reasons.append(f"LOW_DSR({wf_m.dsr_prob:.2f}<{anti_cheat.min_dsr_promotion:.2f})")
     if plateau < anti_cheat.min_plateau_retention:
         reasons.append(f"FAILED_PLATEAU({plateau:.2f}<{anti_cheat.min_plateau_retention:.2f})")
+    if max_mrc > mrc_cap:
+        reasons.append(f"EXCESSIVE_MRC({max_mrc:.1f}%>{mrc_cap:.1f}%)")
 
-    # Reward balanced vol near 6%-8% target + 2x resilience + low drawdown!
-    vol_dev_pen = max(0.0, abs(wf_m.annual_vol - risk.target_annual_vol) - 0.025) * 4.0
-    fitness = (
-        0.45 * wf_m.sharpe
-        + 0.35 * wf_2x.sharpe
-        + 0.20 * dev_m.sharpe
-        + 0.25 * plateau
-        + 0.20 * win_ratio
-        + 0.15 * wf_m.dsr_prob
-        - vol_dev_pen
-        - anti_cheat.complexity_penalty_per_param * len(allocator.params)
+    fitness = compute_meta_fitness(
+        dev_m.sharpe, wf_m.sharpe, wf_2x.sharpe, wf_m.annual_vol,
+        plateau, win_ratio, wf_m.dsr_prob, len(compiled.params), risk, anti_cheat, family=fam,
     )
     promoted = len(reasons) == 0
     diag = (
         f"[MASTER FICC] Dev SR={dev_m.sharpe:.2f} | WF SR={wf_m.sharpe:.2f} "
-        f"(CAGR={wf_m.cagr:+.1%}, Vol={wf_m.annual_vol:.1%}, MaxDD={wf_m.max_drawdown:.1%}) | "
+        f"(CAGR={wf_m.cagr:+.1%}, Vol={wf_m.annual_vol:.1%}, MaxDD={wf_m.max_drawdown:.1%}, MaxMRC={max_mrc:.0f}%) | "
         f"2x SR={wf_2x.sharpe:.2f} | DSR={wf_m.dsr_prob:.0%} | Plateau={plateau:.0%}"
         + (f" | REJECT: {', '.join(reasons)}" if reasons else " | PROMOTED")
     )
     return MetaAllocatorEvalResult(
-        allocator.allocator_id, allocator.family, True, promoted, float(fitness),
+        aid, fam, True, promoted, float(fitness),
         dev_m, wf_m, wf_2x, plateau, win_ratio, reasons, diag,
+        max_asset_class_mrc_pct=max_mrc, wf_excess_returns=wf_excess,
     )
