@@ -1,0 +1,8 @@
+# Cross-platform cloud runtime requirements (Linux Python 3.10-3.14 & macOS)
+numpy>=2.0.0
+pandas>=2.2.0
+scipy>=1.13.0
+requests>=2.31.0
+akshare>=1.16.0
+yfinance>=0.2.50
+pytest>=8.0.0

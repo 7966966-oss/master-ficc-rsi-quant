@@ -1,0 +1,4 @@
+{
+  "$schema": "https://antigravity.google/schemas/environment.json",
+  "install": "bash scripts/setup_cloud_env.sh"
+}

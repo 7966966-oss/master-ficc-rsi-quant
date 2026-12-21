@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -176,6 +178,14 @@ class MasterFICCPanel:
         )
 
 
+def _bootstrap_seed_file(dst: Path, seed_path: Path) -> None:
+    """Copy committed historical seed into local data_cache when running in a fresh cloud sandbox."""
+    if not dst.exists() and seed_path.exists():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(seed_path, dst)
+        logger.info("Bootstrapped cache file from seed: %s -> %s", seed_path, dst)
+
+
 def _refresh_wind_real_backfill(
     start_date: str,
     end_date: str,
@@ -186,6 +196,11 @@ def _refresh_wind_real_backfill(
     wind_cache_dir.mkdir(parents=True, exist_ok=True)
     cn_wind_csv = wind_cache_dir / "wind_cn_bond_real_edb.csv"
     gl_wind_csv = wind_cache_dir / "wind_global_real_edb.csv"
+    project_root = Path(__file__).resolve().parent.parent.parent
+    seed_dir = project_root / "data_seed" / "wind_real_backfill"
+    if wind_cache_dir.resolve() == (project_root / "data_cache" / "wind_real_backfill").resolve():
+        _bootstrap_seed_file(cn_wind_csv, seed_dir / "wind_cn_bond_real_edb.csv")
+        _bootstrap_seed_file(gl_wind_csv, seed_dir / "wind_global_real_edb.csv")
     wsq_patch: dict[str, float] = {}
 
     if refresh or not cn_wind_csv.exists() or not gl_wind_csv.exists():
@@ -494,21 +509,27 @@ if wind_gl_csv is not None and wind_gl_csv.exists():
         m_df = m_df.reindex(new_idx)
         obs_mask = obs_mask.reindex(new_idx).fillna(False)
 
+        orig_cnh_obs = obs_mask["USDCNH"].copy() if "USDCNH" in obs_mask.columns else pd.Series(False, index=new_idx)
+
+        def _bounded_wind_overlay(col_name: str, target_s: pd.Series) -> tuple[pd.Series, pd.Series, pd.Timestamp | None]:
+            s_raw = pd.to_numeric(w_df[col_name], errors="coerce").reindex(new_idx)
+            last_valid = s_raw.last_valid_index()
+            if last_valid is None:
+                return target_s, pd.Series(False, index=new_idx, dtype=bool), None
+            # Only fill short internal holiday gaps strictly <= last real Wind date; NEVER overwrite newer live cloud bars!
+            s_bounded = s_raw.ffill(limit=5).where(new_idx <= last_valid)
+            return s_bounded.combine_first(target_s), s_raw.notna(), pd.Timestamp(last_valid)
+
         if "USDCNH" in w_df.columns:
-            cnh_s = pd.to_numeric(w_df["USDCNH"], errors="coerce").reindex(new_idx)
-            # Replace fabricated USDCNY*1.0008 completely with real Wind EDB USDCNH!
-            px_df["USDCNH"] = cnh_s.ffill(limit=5).combine_first(px_df["USDCNH"])
-            obs_mask["USDCNH"] = cnh_s.notna()
+            px_df["USDCNH"], cnh_mask, cnh_last = _bounded_wind_overlay("USDCNH", px_df["USDCNH"])
+            obs_mask["USDCNH"] = cnh_mask | ((new_idx > cnh_last) & orig_cnh_obs) if cnh_last is not None else orig_cnh_obs
         if "USDCNY" in w_df.columns:
-            cny_s = pd.to_numeric(w_df["USDCNY"], errors="coerce").reindex(new_idx)
-            px_df["USDCNY"] = cny_s.ffill(limit=5).combine_first(px_df["USDCNY"])
-            obs_mask["USDCNY"] = obs_mask["USDCNY"] | cny_s.notna()
+            px_df["USDCNY"], cny_mask, _ = _bounded_wind_overlay("USDCNY", px_df["USDCNY"])
+            obs_mask["USDCNY"] = obs_mask["USDCNY"] | cny_mask
         if "US_REAL_10Y" in w_df.columns:
-            tips_s = pd.to_numeric(w_df["US_REAL_10Y"], errors="coerce").reindex(new_idx)
-            m_df["US_REAL_10Y"] = tips_s.ffill(limit=5).combine_first(m_df["US_REAL_10Y"])
+            m_df["US_REAL_10Y"], _, _ = _bounded_wind_overlay("US_REAL_10Y", m_df["US_REAL_10Y"])
         if "DXY" in w_df.columns:
-            dxy_s = pd.to_numeric(w_df["DXY"], errors="coerce").reindex(new_idx)
-            m_df["DXY"] = dxy_s.ffill(limit=5).combine_first(m_df["DXY"])
+            m_df["DXY"], _, _ = _bounded_wind_overlay("DXY", m_df["DXY"])
 
         resolved = set(w_df.columns)
         derived_cols = [d for d in derived_cols if d.split("(")[0] not in resolved]
@@ -645,7 +666,9 @@ def _run_extractor(
 ) -> None:
     py_bin = project_root / ".venv" / "bin" / "python"
     if not py_bin.exists():
-        raise FileNotFoundError(f"Sibling virtualenv not found for {label}: {py_bin}")
+        # In cloud / single-venv workspaces (e.g. Remote Agents), reuse the active Python interpreter
+        py_bin = Path(sys.executable)
+        logger.info("Sibling .venv not found for %s; using active Python interpreter: %s", label, py_bin)
     args = [
         str(py_bin), "-c", script,
         str(project_root),

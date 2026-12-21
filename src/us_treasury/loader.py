@@ -12,18 +12,29 @@ Strict Real-Market-Data Guarantees:
 
 from __future__ import annotations
 
+import io
 import logging
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import requests
 
 from src.us_treasury.instruments import UST_CODES
 
 logger = logging.getLogger(__name__)
 
 UST_ALL_CURVE_COLS: tuple[str, ...] = ("US_3M", "UST_2Y", "UST_5Y", "UST_10Y", "UST_30Y")
+
+FRED_UST_SERIES_MAP: dict[str, str] = {
+    "US_3M": "DGS3MO",
+    "UST_2Y": "DGS2",
+    "UST_5Y": "DGS5",
+    "UST_10Y": "DGS10",
+    "UST_30Y": "DGS30",
+}
 
 
 @dataclass
@@ -107,6 +118,38 @@ def _fetch_yahoo_us_curve(start_date: str, end_date: str) -> pd.DataFrame:
     return out.sort_index()
 
 
+def _fetch_fred_us_curve(start_date: str, end_date: str, timeout: int = 5) -> pd.DataFrame:
+    """Fetch official Federal Reserve H.15 CMT US Treasury curve from public FRED CSV (cloud-friendly, zero API key)."""
+    series_map: dict[str, pd.Series] = {}
+    for col, sid in FRED_UST_SERIES_MAP.items():
+        url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}"
+        try:
+            r = requests.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; MasterFICCQuant/1.0)"},
+                timeout=timeout,
+            )
+            if r.status_code != 200 or len(r.text) < 20:
+                continue
+            df = pd.read_csv(io.StringIO(r.text))
+            if df.shape[1] < 2:
+                continue
+            d_col, v_col = df.columns[0], df.columns[1]
+            df[d_col] = pd.to_datetime(df[d_col], errors="coerce")
+            df[v_col] = pd.to_numeric(df[v_col], errors="coerce")
+            df = df.dropna(subset=[d_col]).set_index(d_col).sort_index()
+            s = df[v_col].loc[start_date:end_date].dropna()
+            if not s.empty:
+                series_map[col] = s
+        except Exception:
+            continue
+    if not series_map:
+        return pd.DataFrame()
+    out = pd.DataFrame(series_map).sort_index()
+    out = out[out.index.day_of_week < 5]
+    return out
+
+
 def _needs_wind_backup(em_df: pd.DataFrame, yf_df: pd.DataFrame, target_end: pd.Timestamp) -> bool:
     if em_df.empty or yf_df.empty:
         return True
@@ -136,6 +179,15 @@ def load_us_treasury_curve(
     """
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_path = cache_dir / "us_treasury_curve.csv"
+    project_root = Path(__file__).resolve().parent.parent.parent
+    seed_path = project_root / "data_seed" / "us_treasury_curve.csv"
+    if (
+        not cache_path.exists()
+        and seed_path.exists()
+        and cache_dir.resolve() == (project_root / "data_cache").resolve()
+    ):
+        shutil.copy2(seed_path, cache_path)
+        logger.info("Bootstrapped US Treasury curve cache from seed: %s", seed_path)
 
     cached = pd.DataFrame()
     if cache_path.exists():
@@ -153,6 +205,7 @@ def load_us_treasury_curve(
     em_df = pd.DataFrame()
     yf_df = pd.DataFrame()
     wind_df = pd.DataFrame()
+    fred_df = pd.DataFrame()
     try:
         em_df = _fetch_eastmoney_us_curve(start_date)
     except Exception as exc:
@@ -176,12 +229,22 @@ def load_us_treasury_curve(
         except Exception as w_exc:
             logger.warning("Wind EDB US Treasury backup unavailable: %s", w_exc)
 
-    if em_df.empty and yf_df.empty and wind_df.empty:
+        # Cloud-native authoritative Fed H.15 fallback when Wind EDB is unavailable (e.g. Remote Agent Linux sandbox)
+        if wind_df.empty:
+            try:
+                fred_df = _fetch_fred_us_curve(start_date, end_date)
+                if not fred_df.empty:
+                    logger.info("FRED H.15 US Treasury fallback succeeded (%d rows, last=%s).",
+                                len(fred_df), str(fred_df.index.max().date()))
+            except Exception as f_exc:
+                logger.warning("FRED US Treasury fallback unavailable: %s", f_exc)
+
+    if em_df.empty and yf_df.empty and wind_df.empty and fred_df.empty:
         if not cached.empty:
             logger.warning("Using cached US Treasury curve due to offline network.")
             sliced = cached.loc[start_date:end_date].copy().ffill().dropna(subset=list(UST_CODES))
             return sliced, "cache_em_yahoo_ust"
-        raise RuntimeError("Eastmoney, Yahoo Finance, and Wind EDB US Treasury sources all failed and no cache exists.")
+        raise RuntimeError("Eastmoney, Yahoo Finance, Wind EDB, and FRED US Treasury sources all failed and no cache exists.")
 
     # Cross-source sanity check between Eastmoney CMT and Yahoo CBOE yields (if both succeeded)
     if not em_df.empty and not yf_df.empty:
@@ -195,12 +258,12 @@ def load_us_treasury_curve(
 
     # Build FULL-HISTORY union index (preserving existing cache outside [start_date, end_date]!)
     full_idx = pd.DatetimeIndex([])
-    for df in (cached, em_df, wind_df):
+    for df in (cached, em_df, wind_df, fred_df):
         if not df.empty:
             full_idx = full_idx.union(df.index)
-    # Only include Yahoo-only dates for US_3M or if BOTH CMT sources (EM & Wind) are completely empty
+    # Only include Yahoo-only dates for US_3M or if ALL CMT sources (EM, Wind, FRED) are completely empty
     if not yf_df.empty:
-        if em_df.empty and wind_df.empty:
+        if em_df.empty and wind_df.empty and fred_df.empty:
             full_idx = full_idx.union(yf_df.index)
         elif "US_3M" in yf_df.columns:
             # Add Yahoo dates only if they already exist in CMT curve (prevents US bond-holiday 2Y/10Y kinks!)
@@ -209,18 +272,20 @@ def load_us_treasury_curve(
     full_idx = full_idx[full_idx.day_of_week < 5].sort_values().unique()
 
     # Merge raw observations with strict FRESH-OVER-CACHE precedence:
-    # Authoritative CMT (Wind EDB / Eastmoney) > Yahoo (only matching dates or fallback) > Cached
+    # Authoritative CMT (Eastmoney / Wind EDB / FRED H.15) > Yahoo (only matching dates or fallback) > Cached
     raw_merged = pd.DataFrame(index=full_idx, dtype=float)
     for col in UST_ALL_CURVE_COLS:
         s = pd.Series(np.nan, index=full_idx, dtype=float)
         # 1. Start with freshest authoritative CMT sources
+        if not fred_df.empty and col in fred_df.columns:
+            s = fred_df[col].reindex(full_idx).combine_first(s)
         if not wind_df.empty and col in wind_df.columns:
             s = wind_df[col].reindex(full_idx).combine_first(s)
         if not em_df.empty and col in em_df.columns:
-            # Eastmoney official CMT overrides where present (or fills dates Wind missed)
+            # Eastmoney official CMT overrides where present (or fills dates Wind/FRED missed)
             if col in UST_CODES:
                 s = em_df[col].reindex(full_idx).combine_first(s)
-        # 2. Yahoo ^IRX for US_3M if Wind US_3M missing; Yahoo 5Y/10Y/30Y only where CMT missing on valid UST_2Y dates
+        # 2. Yahoo ^IRX for US_3M if Wind/FRED US_3M missing; Yahoo 5Y/10Y/30Y only where CMT missing on valid UST_2Y dates
         if not yf_df.empty:
             if col == "US_3M" and "US_3M" in yf_df.columns:
                 s = s.combine_first(yf_df["US_3M"].reindex(full_idx))
@@ -231,6 +296,7 @@ def load_us_treasury_curve(
                     has_2y = (
                         (em_df["UST_2Y"].reindex(full_idx).notna() if (not em_df.empty and "UST_2Y" in em_df.columns) else False)
                         | (wind_df["UST_2Y"].reindex(full_idx).notna() if (not wind_df.empty and "UST_2Y" in wind_df.columns) else False)
+                        | (fred_df["UST_2Y"].reindex(full_idx).notna() if (not fred_df.empty and "UST_2Y" in fred_df.columns) else False)
                     )
                     if isinstance(has_2y, pd.Series) and has_2y.any():
                         yf_s = yf_df[yf_c].reindex(full_idx).where(has_2y)
@@ -250,7 +316,7 @@ def load_us_treasury_curve(
     obs_mask = window.notna()
     window = window.ffill()
     if "US_3M" not in window.columns or window["US_3M"].isna().all():
-        logger.warning("US_3M unavailable from Wind/Yahoo; using UST_2Y proxy (flagged degraded).")
+        logger.warning("US_3M unavailable from Wind/FRED/Yahoo; using UST_2Y proxy (flagged degraded).")
         window["US_3M"] = window["UST_2Y"].clip(lower=0.05)
     else:
         window["US_3M"] = window["US_3M"].fillna(window["UST_2Y"].clip(lower=0.05))
@@ -258,9 +324,16 @@ def load_us_treasury_curve(
     window.attrs["raw_observed_mask"] = obs_mask.reindex(window.index).fillna(False)
 
     if not em_df.empty or not yf_df.empty:
-        src = "live_em_yahoo_ust+wind_backup" if not wind_df.empty else "live_em_yahoo_ust"
+        if not wind_df.empty:
+            src = "live_em_yahoo_ust+wind_backup"
+        elif not fred_df.empty:
+            src = "live_em_yahoo_ust+fred_backup"
+        else:
+            src = "live_em_yahoo_ust"
     elif not wind_df.empty:
         src = "live_wind_edb_ust_backup"
+    elif not fred_df.empty:
+        src = "live_fred_cmt_ust_backup"
     else:
         src = "cache_em_yahoo_ust"
     return window, src

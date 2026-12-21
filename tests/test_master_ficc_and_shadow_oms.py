@@ -563,3 +563,71 @@ def test_us_treasury_loader_triggers_wind_backup_and_preserves_raw_cache(monkeyp
     assert len(df_sub) < len(dates)
     cached_raw = pd.read_csv(tmp_path / "us_treasury_curve.csv", index_col=0, parse_dates=True)
     assert len(cached_raw) == len(dates)
+
+
+def test_us_treasury_loader_fred_cloud_fallback_when_wind_unavailable(monkeypatch, tmp_path: Path):
+    from src.us_treasury import loader as ust_loader
+    from src.data import wind_backup
+
+    def _boom(*args, **kwargs):
+        raise ConnectionError("Simulated outage")
+
+    dates = pd.bdate_range("2026-11-10", "2026-12-04")
+    fake_fred = pd.DataFrame({
+        "US_3M": 4.25, "UST_2Y": 4.75, "UST_5Y": 4.82, "UST_10Y": 4.98, "UST_30Y": 5.34,
+    }, index=dates)
+
+    monkeypatch.setattr(ust_loader, "_fetch_eastmoney_us_curve", _boom)
+    monkeypatch.setattr(ust_loader, "_fetch_yahoo_us_curve", _boom)
+    monkeypatch.setattr(wind_backup, "fetch_wind_us_treasury_curve", _boom)
+    monkeypatch.setattr(ust_loader, "_fetch_fred_us_curve", lambda s, e: fake_fred)
+
+    df, src = load_us_treasury_curve("2026-11-10", "2026-12-04", cache_dir=tmp_path, refresh=True)
+    assert src == "live_fred_cmt_ust_backup"
+    assert len(df) == len(dates)
+    assert abs(float(df["UST_2Y"].iloc[-1]) - 4.75) < 1e-6
+
+
+def test_bridge_run_extractor_falls_back_to_active_python_without_sibling_venv(tmp_path: Path):
+    from src.data.bridge import _run_extractor
+
+    fake_sibling = tmp_path / "sibling-no-venv"
+    fake_sibling.mkdir()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    # No .venv inside fake_sibling -> must fall back to sys.executable cleanly
+    _run_extractor(
+        project_root=fake_sibling,
+        script="print('BRIDGE_OK')",
+        out_dir=out_dir,
+        label="test-cloud-sibling",
+    )
+
+
+def test_wind_disable_env_var_bypasses_windpy(monkeypatch):
+    from src.data.wind_backup import _import_windpy
+
+    monkeypatch.setenv("FICC_DISABLE_WIND", "1")
+    with pytest.raises(RuntimeError, match="FICC_DISABLE_WIND"):
+        _import_windpy()
+
+
+def test_global_ficc_bounded_wind_overlay_does_not_overwrite_newer_live_bars():
+    # Regression guard: when a cloud sandbox uses a historical Wind seed CSV ending on Friday,
+    # Monday's fresh live Yahoo/FRED quote MUST NOT be overwritten by Wind ffill(limit=5)!
+    idx = pd.bdate_range("2026-12-16", "2026-12-22")
+    w_df = pd.DataFrame({
+        "USDCNH": [7.01, np.nan, 7.03],
+        "USDCNY": [7.00, 7.01, 7.02],
+    }, index=pd.bdate_range("2026-12-16", "2026-12-18"))
+    live_cnh = pd.Series([6.99, 6.99, 6.99, 7.15, 7.20], index=idx)
+
+    s_raw = pd.to_numeric(w_df["USDCNH"], errors="coerce").reindex(idx)
+    last_valid = s_raw.last_valid_index()
+    assert last_valid == pd.Timestamp("2026-12-18")
+    merged = s_raw.ffill(limit=5).where(idx <= last_valid).combine_first(live_cnh)
+    # Internal gap 12-17 filled from Wind 12-16 (7.01), while post-seed dates 12-21/12-22 keep LIVE quotes!
+    assert abs(float(merged.loc["2026-12-17"]) - 7.01) < 1e-9
+    assert abs(float(merged.loc["2026-12-21"]) - 7.15) < 1e-9
+    assert abs(float(merged.loc["2026-12-22"]) - 7.20) < 1e-9

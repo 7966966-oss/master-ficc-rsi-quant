@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -127,8 +128,8 @@ INSTRUMENT_CONTRACT_SPECS: dict[str, ContractSpec] = {
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 SCRATCH_ROOT = PROJECT_ROOT.parent
-DEFAULT_CN_BOND_ROOT = SCRATCH_ROOT / "cn-bond-rsi-quant"
-DEFAULT_GLOBAL_FICC_ROOT = SCRATCH_ROOT / "global-ficc-rsi-quant"
+DEFAULT_CN_BOND_ROOT = Path(os.environ["CN_BOND_ROOT"]).expanduser() if os.environ.get("CN_BOND_ROOT") else (SCRATCH_ROOT / "cn-bond-rsi-quant")
+DEFAULT_GLOBAL_FICC_ROOT = Path(os.environ["GLOBAL_FICC_ROOT"]).expanduser() if os.environ.get("GLOBAL_FICC_ROOT") else (SCRATCH_ROOT / "global-ficc-rsi-quant")
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "outputs"
 
 

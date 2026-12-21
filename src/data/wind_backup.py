@@ -114,6 +114,8 @@ _WIND_SESSION_DEPTH = 0
 
 
 def _import_windpy():
+    if os.environ.get("FICC_DISABLE_WIND", "").strip().lower() in ("1", "true", "yes"):
+        raise RuntimeError("WindPy disabled via FICC_DISABLE_WIND")
     for extra in (os.environ.get("WIND_PY_DIR"), *WIND_PY_EXTRA_PATHS):
         if extra and os.path.isdir(extra) and extra not in sys.path:
             sys.path.insert(0, extra)
